@@ -1,0 +1,104 @@
+name: Build, test and publish
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "examples/**"
+      - "pyproject.toml"
+      - ".github/workflows/publish.yml"
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "examples/**"
+      - "pyproject.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build the wheel from the source distribution
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Check the project, release tag and license
+        shell: python
+        run: |
+          import email
+          import os
+          import pathlib
+          import zipfile
+
+          output = pathlib.Path("dist")
+          wheel, = output.glob("*.whl")
+          source, = output.glob("*.tar.gz")
+          with zipfile.ZipFile(wheel) as archive:
+              metadata, = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+              package = email.message_from_bytes(archive.read(metadata))
+              if not any(p.endswith(".dist-info/licenses/LICENSE") for p in archive.namelist()):
+                  raise SystemExit("Missing LICENSE in wheel")
+          version = package["Version"]
+          if package["Name"] != "agent-studio-runtime" or source.name != f"agent_studio_runtime-{version}.tar.gz":
+              raise SystemExit("Unexpected project or source version")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Git tag and wheel version must match")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - name: Test the installed distribution
+        run: |
+          python -m pip install dist/*.whl
+          python -m pip check
+          python -I -m unittest discover -s tests -p "*_test.py"
+          python -I examples/first_agent.py
+          python -I examples/segmented_history.py
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: pypi
+      url: https://pypi.org/project/agent-studio-runtime/
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
