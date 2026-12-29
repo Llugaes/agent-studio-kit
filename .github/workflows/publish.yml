@@ -52,7 +52,7 @@ jobs:
               if not any(p.endswith(".dist-info/licenses/LICENSE") for p in archive.namelist()):
                   raise SystemExit("Missing LICENSE in wheel")
           version = package["Version"]
-          if package["Name"] != "agent-studio-runtime" or source.name != f"agent_studio_runtime-{version}.tar.gz":
+          if package["Name"] != "leap-agent-studio-runtime" or source.name != f"leap_agent_studio_runtime-{version}.tar.gz":
               raise SystemExit("Unexpected project or source version")
           if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
               raise SystemExit("Git tag and wheel version must match")
@@ -92,7 +92,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     environment:
       name: pypi
-      url: https://pypi.org/project/agent-studio-runtime/
+      url: https://pypi.org/project/leap-agent-studio-runtime/
     runs-on: ubuntu-latest
     permissions:
       id-token: write

@@ -1,0 +1,145 @@
+{
+  "$defs": {
+    "Edge": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Source",
+          "type": "string"
+        },
+        "target": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Target",
+          "type": "string"
+        },
+        "port": {
+          "default": "next",
+          "enum": [
+            "next",
+            "yes",
+            "no"
+          ],
+          "title": "Port",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "target"
+      ],
+      "title": "Edge",
+      "type": "object"
+    },
+    "Node": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "input",
+            "agent",
+            "branch",
+            "tool",
+            "transform",
+            "output"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 60,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "prompt": {
+          "default": "",
+          "maxLength": 5000,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Tools",
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "title": "Skills",
+          "type": "array"
+        },
+        "model": {
+          "default": "inherit",
+          "maxLength": 100,
+          "title": "Model",
+          "type": "string"
+        },
+        "limit": {
+          "default": 6,
+          "maximum": 14,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name"
+      ],
+      "title": "Node",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": "1",
+      "default": "1",
+      "title": "Version",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 90,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/Node"
+      },
+      "maxItems": 32,
+      "title": "Nodes",
+      "type": "array"
+    },
+    "edges": {
+      "items": {
+        "$ref": "#/$defs/Edge"
+      },
+      "maxItems": 65,
+      "title": "Edges",
+      "type": "array"
+    }
+  },
+  "required": [
+    "name",
+    "nodes",
+    "edges"
+  ],
+  "title": "Graph",
+  "type": "object"
+}

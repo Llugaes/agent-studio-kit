@@ -1,0 +1,697 @@
+"""Goal-driven Studio. The Agent owns the loop. No execution graph in the agent contract."""
+import asyncio,json,hashlib,time,uuid
+from contextlib import nullcontext
+from datetime import datetime,timezone
+from typing import Literal
+from pydantic import Field
+from pydantic_ai import Agent,Tool,UsageLimits,ToolOutput,ModelRetry
+from pydantic_ai.messages import ModelRequest,UserPromptPart,ModelResponse,TextPart
+import re
+from agent_runtime import policy, business, receipt_view
+from agent_runtime.autonomy import RuntimeView
+from agent_runtime.tool_evidence import present as present_tool_text
+from pydantic import TypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from openai import AsyncOpenAI
+import httpx2
+from jsonschema import Draft202012Validator
+from agent_runtime.providers import ROOT, Problem, models, completion, cache_stats, CUSTOM
+from .registry import CatalogMap, notify, check_access
+from agent_runtime.graph import ID, Strict, Graph, Ask, issues, clean
+from agent_runtime.resources import tools, servers, skills, session, active_data, mcp_result
+from agent_runtime.runtime import execute
+from agent_runtime import checkpoints, transport_policy, read_progress, execution
+from .options import RuntimeOptions, apply_step, steps
+
+class Block(Strict):
+    id:ID
+    title:str=Field(min_length=1,max_length=80)
+    text:str=Field(min_length=1,max_length=11000)
+    enabled:bool=True
+
+class Routine(Strict):
+    id:ID
+    description:str=Field(min_length=1,max_length=500)
+    graph:Graph
+
+class Ability(Strict):
+    op:ID
+    kind:Literal['skill','mcp','local','workflow']
+    name:str=Field(min_length=1,max_length=96)
+    description:str=Field(min_length=1,max_length=1300)
+    body:str=Field(default="",max_length=12000)
+    pinned:bool=False
+    returns:str=Field(default='',max_length=600,exclude_if=lambda v:not v)
+    avoid:str=Field(default='',max_length=600,exclude_if=lambda v:not v)
+    skillVersion:int|None=Field(default=None,ge=1,exclude_if=lambda v:v is None)
+    domain:str=Field(default="",max_length=50,exclude_if=lambda v:not v,pattern=r"^[^\r\n]*$")
+    graph:Graph|None=None
+
+# Hosts register structured response contracts at startup. Definitions only select a key.
+contracts=CatalogMap("contracts")
+contract_settings=CatalogMap("contract_settings")
+# Only trusted host registrations opt into concurrency. Drafts cannot grant it.
+parallel_safe = CatalogMap('parallel')
+host_access=CatalogMap('access')
+from contextvars import ContextVar
+tool_span=ContextVar('tool_span',default=None)
+def mark_service(start_ms,end_ms,source):
+    span=tool_span.get()
+    if span is not None:
+        span.update(serviceStartMs=start_ms,serviceEndMs=end_ms,source=source)
+
+def can_parallel(a):
+    return (a.kind=='local' and a.op in parallel_safe or
+            a.kind=='mcp' and tools.get(a.op,{}).get('parallelSafe') is True or
+            a.kind=='skill')
+
+class Definition(Strict):
+    options: RuntimeOptions | None = Field(None, exclude_if=lambda value: value is None)
+    quoteToolText:bool=Field(default=False,exclude_if=lambda v:not v)
+    parallelism:int=Field(default=1,ge=1,le=4,exclude_if=lambda n:n==1)
+    contract:ID|None=Field(default=None,exclude_if=lambda v:v is None)
+    policies:dict[str,policy.Binding]=Field(default_factory=dict,max_length=10,exclude_if=lambda v:not v)
+    version:Literal['agent.v3']='agent.v3'
+    model:str="chat"
+    name:str=Field(min_length=1,max_length=90)
+    purpose:str=Field(min_length=1,max_length=500)
+    blocks:list[Block]=Field(min_length=1,max_length=32)
+    abilities:list[Ability]=Field(default_factory=list,max_length=42)
+    maxCalls:int=Field(default=8,ge=1,le=16)
+    maxTools:int=Field(default=7,ge=0,le=24)
+    memoryTurns:int=Field(default=6,ge=0,le=16)
+
+class Design(Strict):
+    text:str=Field(min_length=1,max_length=5000)
+    model:str="chat"
+    current:Definition|None=None
+    selected:str=""
+    disabled:list[str]=Field(default_factory=list,max_length=160)
+    grants:list[str]=Field(default_factory=list,max_length=100)
+    extra:list[Ability]=Field(default_factory=list,max_length=24)
+    required:list[str]=Field(default_factory=list,max_length=42)
+
+class Turn(Strict):
+    definition:Definition
+    text:str=Field(min_length=1,max_length=5000)
+    case:Literal["A","B","C","D","E"]="A"
+    history:list[list[dict]]=Field(default_factory=list,max_length=16)
+    remoteOK:bool=False
+
+def fingerprint(v):
+    return hashlib.sha256(json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:12]
+
+def assembled(d):
+    return "\n\n".join([b.text for b in d.blocks if b.enabled]+[a.body for a in sorted(d.abilities,key=lambda x:x.op) if a.kind=="skill" and a.pinned])
+
+def available():
+    result={}
+    def add(op,kind,name,description,**kwargs):
+        result[op]=Ability(op=op,kind=kind,name=name,description=description,**kwargs)
+    for k,(name,desc,fn) in business.TOOLS.items():add(k,'local',name,desc)
+    for k,v in tools.items():add(k,'mcp',v['name'],v['description'] or v['name'],domain=v.get('domain',''))
+    for k,v in skills.items():add("skill_"+k,"skill",v["name"],"查阅"+v["name"]+"的方法和要求。",body=v["body"])
+    return result
+
+def check(d):
+    policy.validate(d)
+    if d.options:
+        cfg = d.options
+        names = {item.op for item in d.abilities}
+        unknown = set(cfg.tools.by_name) - names - execution.HELPERS
+        if cfg.context.receipts:
+            unknown.update(set(cfg.context.receipts.keep_by_tool) - names)
+        if unknown:
+            raise Problem("选项引用未绑定的工具 · " + ", ".join(sorted(unknown)))
+        if any(pair not in steps for pair in cfg.steps.items()):
+            raise Problem("项目没有登记指定的生命周期方法。")
+        summary_model = cfg.context.history.compress.model
+        if summary_model and summary_model not in models():
+            raise Problem("摘要模型未连接。")
+        if cfg.context.history.mode == "segmented" and not d.memoryTurns:
+            raise Problem("分段历史需要启用会话历史。")
+    if d.contract:
+        if d.contract not in contracts:raise Problem("本进程未注册此输出协议。")
+    if d.model not in models():raise Problem("当前模型未连接。")
+    if not assembled(d) or len(assembled(d))>42000:raise Problem("启用的指令为空或超过 42000 字。")
+    if len({b.id for b in d.blocks})!=len(d.blocks) or len({a.op for a in d.abilities})!=len(d.abilities):raise Problem("有重复的能力或段落 ID。")
+    catalog=available(); external=False
+    for a in d.abilities:
+        if a.skillVersion and a.kind!='skill':raise Problem('版本引用仅限 Skill。')
+        if a.domain and a.kind!='mcp':raise Problem('业务域仅可用于 MCP 工具。')
+        if a.op in business.TOOLS and a.kind!='local':raise Problem('业务工具注册类型不符。')
+        if a.pinned and a.kind!="skill":raise Problem("只有 Skill 可以常驻。")
+        if a.kind=="skill" and not a.body:raise Problem(a.name+" 缺少指令。")
+        if a.kind=="workflow" and a.graph:
+            problems=issues(a.graph,tools,skills)
+            if problems:raise Problem(a.name+" · "+problems[0])
+            if any(n.model not in ("inherit",d.model) or n.tools for n in a.graph.nodes):external=True
+        elif a.graph is not None:raise Problem("仅 Workflow 允许携带子图。")
+        elif a.kind!='skill':
+            if a.kind == "workflow":
+                raise Problem("缺少工作流内容。")
+            if a.op not in catalog or catalog[a.op].kind != a.kind:
+                raise Problem(a.name + " 不在已注册的能力目录中。")
+        if a.kind == "mcp":
+            external = True
+    return external
+verify=check
+
+def design_policies(obj,current,request,*,retry=False):
+    """Treat unrequested checks as suggestions to omit, never as an implicit default.
+    Quoted intent is a design aid only. The user still reviews and applies the diff.
+    """
+    prior=current.policies if current else {}
+    updates=obj.pop('policies',{}) or {}
+    quotes=obj.pop('reviewRequest',{})
+    if not isinstance(updates,dict) or not isinstance(quotes,dict):raise ValueError('策略与原文引句必须为对象。')
+    for key in ('reply','verification','context'):
+        if key not in updates:continue
+        quote=quotes.get(key)
+        if isinstance(quote,str) and len(quote.strip())>=2 and quote.strip() in request:continue
+        old=prior.get(key,policy.Binding(id='default'))
+        new=policy.Binding.model_validate(updates[key])
+        changed=(old!=new if key!='context' else
+                 bool(old.params.get('verifyRecall'))!=bool(new.params.get('verifyRecall')))
+        if retry and changed:
+            raise ValueError('缺少 '+key+' 的操作原文。用户确实指定核验策略时，在 JSON 顶层另加 reviewRequest 对象，键为 '+key+'，值为本轮 request 中的连续原文。没有明确要求就撤销这项变更。')
+        if key!='context':
+            updates.pop(key)
+        else:
+            old=prior.get(key)
+            held=old and old.id=='managed' and old.params.get('verifyRecall')
+            if held and updates[key].get('id')!='managed':
+                updates.pop(key)
+            elif updates[key].get('id')=='managed':
+                params=updates[key].setdefault('params',{})
+                if held:params['verifyRecall']=True
+                else:params.pop('verifyRecall',None)
+    return {**prior,**updates}
+
+async def generate(req,calls):
+    catalog={k:a for k,a in available().items() if a.kind!='mcp' or k in req.grants}
+    catalog={k:a for k,a in catalog.items() if k not in req.disabled}
+    catalog.update({a.op:a for a in req.extra if a.kind=="workflow" and a.graph})
+    current=req.current
+    if current:catalog.update({a.op:a for a in current.abilities})
+    if req.selected and current:
+        d=current.model_copy(deep=True)
+        item=next((b for b in d.blocks if b.id==req.selected),None)
+        if req.selected.startswith('ability:'):item=next((a for a in d.abilities if 'ability:'+a.op==req.selected),None)
+        if not item:raise Problem('编辑对象已不存在。')
+        field='text' if isinstance(item,Block) else ('body' if item.kind=='skill' else 'description')
+        if field=='description':
+            allowed={'description','returns','avoid'}
+            guide='只允许调整当前工具的说明。根据用户要求只输出有变化字段组成的 JSON 对象，键限 description（用途）、returns（返回字段和单位）、avoid（适用边界）。只写用户要求改变的事项，不修改参数合同、权限或实现。无法满足时返回空对象。输出内容用简体中文。'
+            current_fields={k:getattr(item,k) for k in sorted(allowed)}
+            messages=[dict(role='system',content=guide),dict(role='user',content=json.dumps(dict(request=req.text,tool=item.op,original=current_fields,parameters=parameters(item)),ensure_ascii=False))]
+            z=await completion(d.model,dict(messages=messages,temperature=0,max_tokens=1100),calls,'修改工具说明')
+            try:
+                patch=clean(z['choices'][0]['message']['content'])
+                if not isinstance(patch,dict) or set(patch)-allowed or not all(isinstance(v,str) for v in patch.values()):raise ValueError()
+                for field,value in patch.items():setattr(item,field,value.strip())
+                d=Definition.model_validate(d.model_dump())
+            except Exception:raise Problem('工具说明修改无效。可调整用途、返回字段或使用边界。')
+            check(d)
+            return d
+        messages=[dict(role='system',content='只按用户要求改写所选指令。保留其他约束，只返回可直接保存的指令正文，不用标题、解释或代码块。'),dict(role='user',content=json.dumps(dict(original=getattr(item,field),request=req.text),ensure_ascii=False))]
+        z=await completion(d.model,dict(messages=messages,max_tokens=1700),calls,"修改指令")
+        setattr(item,field,z['choices'][0]['message']['content'].strip())
+        if isinstance(item,Ability) and item.kind=='skill':item.skillVersion=None
+        d=Definition.model_validate(d.model_dump());check(d);return d
+    desc=[dict(id=a.op,kind=a.kind,name=a.name,description=a.description[:160]) for a in catalog.values()]
+    old=current.model_dump(exclude={'abilities','version','model'}) if current else None
+    if old:old.update(ids=[v.op for v in current.abilities])
+    msg=[dict(role="system",content=(ROOT/'designer.md').read_text('utf8')+'\n策略目录'+policy.guide()+"\n能力目录\n"+json.dumps(desc,ensure_ascii=False)),dict(role='user',content=json.dumps(dict(request=req.text,current=old,required=req.required),ensure_ascii=False))]
+    for attempt in range(3):
+        response=await completion(current.model if current else req.model,dict(messages=msg,temperature=.15,max_tokens=3700),calls,'设计 Agent')
+        raw=response["choices"][0]["message"].get('content') or ""
+        try:
+            obj=clean(raw)
+            ids=list(dict.fromkeys(obj.pop("ids",[])+req.required))
+            if any(k not in catalog for k in ids):raise ValueError("请只选目录内的 ID")
+            obj.pop('contract',None)
+            obj['parallelism']=current.parallelism if current else 1
+            if current and current.contract:obj['contract']=current.contract
+            if current:
+                obj['quoteToolText'] = current.quoteToolText
+                if current.options:
+                    obj["options"] = current.options.model_copy(deep=True)
+            obj['policies']=design_policies(obj,current,req.text,retry=attempt==0)
+            d=Definition(**obj,model=current.model if current else req.model,abilities=[catalog[k] for k in ids])
+            check(d);return d
+        except (TypeError,ValueError,KeyError,AttributeError,Problem) as exc:
+            error=str(exc)[:360]
+            msg.extend([dict(role='assistant',content=raw[:10000]),dict(role='user',content="只修正这些错误，返回完整定义。"+error)])
+    raise Problem("模型未能生成合规配置。"+error)
+
+
+class Meter(httpx2.AsyncBaseTransport):
+    def __init__(self,d,calls,wire,step,emit,view,system):
+        self.view,self.instructions=view,system
+        self.d,self.calls,self.wire,self.step,self.emit=d,calls,wire,step,emit
+    async def handle_async_request(self,request):
+        obj=json.loads(await request.aread())
+        msgs=obj['messages']
+        self.view.project(msgs)
+        if self.d.quoteToolText:
+            obj['messages']=msgs=present_tool_text(msgs,True)
+        systems=[m['content'] for m in msgs if m['role'] in ('system','developer')]
+        system=systems[0] if systems else ''
+        for note in systems[1:]:
+            match=re.fullmatch(r'The following tool\(s\) are now available: (`[a-zA-Z0-9_:-]+`(?:, `[a-zA-Z0-9_:-]+`)*)',note)
+            if not match or not {s.strip('`') for s in match[1].split(', ')}<=self.view.allowed() & (self.view.loaded|{'read_fields'}):
+                raise Problem('工具增量声明与本轮目录不符。')
+        schema=obj.get("tools",[])
+        names=[t['function']['name'] for t in schema]
+        expected=list(self.view.allowed())
+        if self.d.contract:expected.append("final_result")
+        if system!=self.instructions or sorted(names)!=sorted(expected):
+            raise Problem("实际出站的指令或能力与当前授权清单不符，已停止。")
+        if names:obj["parallel_tool_calls"]=self.d.parallelism>1
+        if n_calls:=sum(c['stage'].startswith('模型 ') for c in self.calls):
+            if n_calls>=self.d.maxCalls:raise Problem("本轮决策次数已用完。")
+        if len(self.calls)>=36:raise Problem("达到总调用上限。")
+        n=len(self.wire['rounds'])+1
+        closing=bool(getattr(self.view,'progress',None) and self.view.progress.project(obj,n,self.step))
+        if closing:
+            schema=obj.get('tools',[])
+            names=[t['function']['name'] for t in schema]
+        entry=dict(systemHash=fingerprint(system),toolHash=fingerprint(schema),requestHash=fingerprint([msgs,schema]),roles=[m['role'] for m in msgs])
+        entry.update(parallelToolCalls=obj.get('parallel_tool_calls',False),announcements=systems[1:],visibleTools=names,mcp=sorted(self.view.loaded),working=self.view.snapshot() if self.view.managed else None)
+        # Per-message structure only. Never persist a second copy of user/tool content.
+        entry['messageKeys']=[fingerprint(m) for m in msgs]
+        self.wire["rounds"].append(entry)
+        if n==1:self.wire.update(system=system,toolNames=names,**entry)
+        self.emit({"pending":"等候第 "+str(n)+" 次模型选择"})
+        journal=checkpoints.active.get()
+        run = execution.current.get()
+        limit = journal.limit if journal else run.options.context.input_limit if run else None
+        if run and "fit" in run.options.steps:
+            requested = apply_step(run.options, "fit", limit, lambda value: value)
+            if type(requested) is not int or requested <= 0:
+                raise Problem("输入预算必须为正整数。")
+            limit = min(requested, limit) if limit else requested
+        def send():
+            return transport_policy.model_step(obj,lambda:completion(self.d.model,obj,self.calls,"模型 "+str(n)),
+                                               limit, self.view.projections)
+        resp,budget=await journal.decision(n,obj,self.calls,send,self.view.projections,limit) if journal else await send()
+        # A provider may reuse a call ID in a later decision.
+        self.view.projections.clear()
+        entry['inputBudget']=budget
+        if run:
+            run.record('input', number=n, limit=limit, **budget)
+        if budget['pruned']:
+            entry.update(requestHash=fingerprint([msgs,schema]),messageKeys=[fingerprint(m) for m in msgs])
+            if n==1:self.wire.update(entry)
+        batch=resp["choices"][0]["message"].get('tool_calls') or []
+        chosen=[t["function"]["name"] for t in batch]
+        if closing and set(chosen)-set(names):
+            raise Problem('模型在保留的答复轮中请求了不可用的工具。')
+        ids=[t.get('id') for t in batch]
+        self.step(kind="model",name="模型选择",chosen=chosen,callIds=ids,number=n,usage=self.calls[-1],visibleTools=names)
+        if len(batch)>1 and (not all(ids) or len(ids)!=len(set(ids))):
+            raise Problem("同一轮的工具请求缺少唯一调用 ID。")
+        return httpx2.Response(200,json=resp,request=request)
+
+async def query(op,args):
+    info=tools[op]
+    if info.get('access','read')!='read' and (not checkpoints.operation_key.get() or not checkpoints.active.get()):
+        raise Problem('此 MCP 工具需要通过业务会话的权限检查。')
+    server=servers[info['server']]
+    if 'invoke' in server:
+        Draft202012Validator(info['schema']).validate(args)
+        return await server['invoke'](op,args)
+    Draft202012Validator(info['schema']).validate(args)
+    run = execution.current.get()
+    connection = session(server, timeout=run.tool_timeout(op)) if run else session(server)
+    async with asyncio.timeout(None if run else 42):
+        async with connection as s:
+            receipt=await s.call_tool(info['name'],arguments=args)
+    return mcp_result(receipt,info['name'])
+
+def schema(properties):
+    return dict(type="object",properties=properties,required=list(properties),additionalProperties=False)
+def tool_description(a):
+    return '\n'.join([a.description,*(['返回字段和含义：'+a.returns] if a.returns else []),*(['使用边界：'+a.avoid] if a.avoid else [])])
+def parameters(a):
+    if a.op in business.TOOLS:return TypeAdapter(business.TOOLS[a.op][2]).json_schema()
+    if a.kind=='mcp':return tools[a.op]["schema"]
+    if a.graph:return schema({"task":{"type":"string","description":"子任务和必要参数"}})
+    return schema({})
+
+async def act(turn,emit=lambda x:None,*,context_note='',context_applied=False):
+    run = execution.Execution(turn.definition) if turn.definition.options else None
+    token = execution.current.set(run)
+    try:
+        result = await _act(turn, emit, context_note=context_note, context_applied=context_applied)
+        if run:
+            result["runtime"] = run.report()
+        return result
+    finally:
+        execution.current.reset(token)
+
+
+async def _act(turn, emit, *, context_note='',context_applied=False):
+    d=turn.definition
+    if check(d) and not turn.remoteOK:raise Problem('请先确认本轮外部调用。')
+    active_data.set(turn.case)
+    events=[];calls=[];wire={"rounds":[]};start=time.monotonic()
+    def step(**kw):
+        events.append(kw);emit({"event":kw})
+    history=turn.history[-d.memoryTurns:] if d.memoryTurns else []
+    if not context_applied:
+        if d.options and d.options.context.history.mode != "segmented":
+            history = apply_step(d.options, "history", history, lambda rows: policy.invoke(d, "context", rows))
+        else:
+            history=policy.invoke(d,'context',history)
+    # No review object or receipt copies on the ordinary Agent Loop.
+    def reviewer(slot):
+        binding=d.policies.get(slot)
+        if binding and binding.id!='default':
+            return policy.Review(d,turn.text,calls,slot)
+    proposal=reviewer('reply')
+    verification=reviewer('verification')
+    index=policy.inline.TurnIndex(verification.params.brief) if verification and verification.info['id']=='inline' else None
+    revised={}
+    run = execution.current.get()
+    seen={}
+    history_views={}
+    def before(op):
+        if sum(seen.values())>=d.maxTools:raise Problem('已用完本轮能力调用预算。')
+        ok=policy.invoke(d,'tools',op,seen.get(op,0))
+        if 'tools' in d.policies:step(**policy.hook(d,'tools',op+' 第 '+str(seen.get(op,0)+1)+' 次'+('，允许调用' if ok else '，已达单项上限'),'allow' if ok else 'hold'))
+        if not ok:raise Problem('已达到 '+op+' 的重复调用限制，本轮暂停。')
+        if run:
+            run.reserve(op, seen)
+        seen[op]=seen.get(op,0)+1
+        limit=d.policies.get('tools')
+        if limit and limit.id=='repeat' and not policy.invoke(d,'tools',op,seen[op]):
+            view.exhausted.add(op)
+            step(**policy.hook(d,'tools',op+' 已达到本轮上限，后续模型请求隐藏该工具，仍可使用其他能力或答复。'))
+    try:
+        prior=ModelMessagesTypeAdapter.validate_python([msg for batch in history for msg in batch])
+        for msg in prior:
+            if any(p.part_kind not in ("text","user-prompt","tool-call","tool-return","retry-prompt") for p in msg.parts):raise ValueError()
+            for p in msg.parts:
+                if p.part_kind in ("user-prompt","tool-return") and not isinstance(p.content,(str,dict,list,int,float,bool,type(None))):raise ValueError()
+                if p.part_kind=="user-prompt" and not isinstance(p.content,str):raise ValueError()
+    except Exception:raise Problem('历史消息无效，请用独立问题重试。')
+    step(kind="input",name="用户",text=turn.text)
+    view=RuntimeView(d,history,step,before)
+    view.exhausted=set()
+    view.projections={}
+    options=d.policies.get('tools')
+    view.progress=read_progress.Progress(d,seen,policy.resolve(d.policies,'tools')[1]) if options and options.id=='progress' else None
+    if run and (run.options.tools.rules or "stop" in d.options.steps):
+        settings = view.progress.settings if view.progress else policy.ProgressOptions()
+        if "reuse_stable_reads" in run.options.tools.rules:
+            settings.reuse = True
+        view.progress = read_progress.Progress(d, seen, settings)
+    options=policy.invoke(d,'receipts')
+    receipt_config = run.options.context.receipts if run else None
+    if receipt_config and 'receipts' not in d.policies:
+        if not (index and index.brief):
+            options = receipt_config
+    archive=receipt_view.ReceiptView(options) if options else None
+    if archive:
+        view.helpers.append(archive.tool(d,before,step))
+        if not options.stable:view.exhausted.add('read_fields')
+    recall=view.managed and view.params.verifyRecall and bool(view.shelf)
+    if index and index.brief:
+        view.helpers.append(Tool(index.reader(before,step),name='read_receipt',sequential=True,
+            description='用本轮工具返回的 receipt 编号（如 T1）展开完整数据。需要摘要没有的字段或细节时使用，无需重新调用原始工具。'))
+    if run:
+        available = view.direct | set(view.pool) | {tool.name for tool in view.helpers}
+        available = {name for name in available if run.allowed(name, seen)}
+        selected = set(apply_step(d.options, "tools", sorted(available), lambda names: names))
+        if not selected.issubset(available):
+            raise Problem("工具选择超出已授权范围。")
+        view.eligible = lambda name: name in selected and run.allowed(name, seen)
+    if view.managed:
+        prior=ModelMessagesTypeAdapter.validate_python([msg for batch in view.initial_history for msg in batch])
+    if context_note:
+        prior.insert(0,ModelRequest(parts=[UserPromptPart(content=context_note)]))
+    slots=asyncio.Semaphore(d.parallelism)
+    def bind(a):
+        safe=can_parallel(a)
+        shape=parameters(a)
+        if view.progress and view.progress.settings.catalog:
+            shape=read_progress.schema(a.op,shape)
+        journal=checkpoints.active.get()
+        if journal and journal.modes[a.op]!='read':safe=False
+        async def invoke(ctx,/,**args):
+            # Reserve repeat and turn budgets before any task can suspend.
+            before(a.op)
+            queued=time.monotonic()
+            decision=len(wire['rounds'])
+            per_tool = run.semaphores.get(a.op) if run else None
+            async with per_tool or nullcontext(), slots:
+                started=time.monotonic()
+                span=dict(round=decision,callId=ctx.tool_call_id,parallelSafe=safe,
+                          startMs=round((started-start)*1000,3),queueMs=round((started-queued)*1000,3))
+                notify("before_tool_call", op=a.op)
+                token=tool_span.set(span)
+                children=[];nested=[]
+                failure=None
+                try:
+                    journal=checkpoints.active.get()
+                    check_access(a.op)
+                    async def execute_once():
+                        async def call():
+                            return await execute_bound(args,children,nested)
+                        return await run.tool(a.op, call) if run else await call()
+                    async def dispatch():
+                        if journal:
+                            return await journal.tool(decision,ctx.tool_call_id,a.op,args,
+                                         execute_once,children,nested)
+                        if host_access.get(a.op,'read')!='read':
+                            raise Problem('该操作只允许通过业务会话执行。')
+                        return await execute_once()
+                    if view.progress and (not journal or journal.modes[a.op]=='read'):
+                        out=await view.progress.read(a.op,args,shape,span,dispatch)
+                    else:out=await dispatch()
+                except BaseException as exc:
+                    failure=type(exc).__name__
+                    if journal or not safe or d.parallelism==1 or not isinstance(exc,(TimeoutError,Problem,ConnectionError)):raise
+                    out={'success':False,'error':'本次只读调用未完成，缺失信息不可作为事实。','reason':type(exc).__name__}
+                finally:
+                    tool_span.reset(token)
+                    notify("after_tool_call", op=a.op, error=failure)
+                span['endMs']=round((time.monotonic()-start)*1000,3)
+                event=dict(kind=a.kind,name=a.name,op=a.op,args=args,result=out,children=children,ms=round(span['endMs']-span['startMs']),usage=cache_stats(nested) if nested else None,**span)
+                visible=index.attach(event) if index else out
+                remembered=out
+                if visible is not out and 'receipt' in visible:
+                    remembered={'summary':list(visible['citations'].values()),'partial':True}
+                can_read = sum(seen.values()) < d.maxTools and decision + 1 < d.maxCalls
+                keep = receipt_config.keep_by_tool.get(a.op, []) if receipt_config else []
+                if run:
+                    can_read = can_read and view.eligible("read_fields") and run.attempts + 1 < d.maxCalls
+                success = not isinstance(out, dict) or not (out.get("error") or out.get("success") is False or out.get("ok") is False)
+                custom_receipt = run and "receipt" in run.options.steps
+                if archive and can_read:
+                    item = journal.run["tools"].get(f"{decision}/{ctx.tool_call_id}") if journal else None
+                    def default_receipt(value, *, extra_keep_fields=()):
+                        projection = {**event, "result": value}
+                        result = archive.attach(projection, tool_description(a), checkpoint=item,
+                                                keep_fields=[*keep, *extra_keep_fields])
+                        if "receiptView" in projection:
+                            event["receiptView"] = projection["receiptView"]
+                        return result
+                    projected = apply_step(d.options, "receipt", out, default_receipt, tool=a.op, success=success)
+                    if "receiptView" not in event and projected is not out:
+                        visible = remembered = projected
+                    if 'receiptView' in event:
+                        if not seen.get('read_fields'):view.exhausted.discard('read_fields')
+                        if index and visible is not out:visible={**visible,'result':projected}
+                        else:visible=projected
+                        remembered={'partial':True,'preview':projected['preview'],'notice':'历史摘要，详情需重新查询。'}
+                elif custom_receipt and visible is out:
+                    def project_current(value, *, extra_keep_fields=()):
+                        if archive and success and isinstance(value, (dict, list)):
+                            return receipt_view.project(value, keep_fields=[*keep, *extra_keep_fields])
+                        return value
+                    visible = remembered = apply_step(d.options, "receipt", out, project_current,
+                                                      tool=a.op, success=success)
+                elif archive and success and visible is out and isinstance(out,(dict,list)):
+                    def fallback():
+                        return receipt_view.pack(receipt_view.project(out, keep_fields=keep))
+                    view.projections[ctx.tool_call_id] = fallback
+                    if run:
+                        run.record("receipt", op=a.op, reason="no_read_budget")
+                if visible is not out:
+                    history_views[(a.op,ctx.tool_call_id)]=(visible,remembered)
+                step(**event)
+                return visible
+        async def execute_bound(args,children,nested):
+            emit(dict(pending="调用 "+a.name))
+            if a.kind=='mcp':
+                view.check_target(a.op)
+                out=await query(a.op,args)
+                evidence=d.policies.get('evidence')
+                if evidence and evidence.id!='default':
+                    raw=out
+                    out=policy.invoke(d,'evidence',raw)
+                    if out is not raw:step(**policy.hook(d,'evidence','按显式配置筛选工具结果。'))
+            elif a.kind=='skill':out=a.body
+            elif a.kind=='local':
+                import inspect
+                fn = business.TOOLS[a.op][2]
+                Draft202012Validator(parameters(a)).validate(args)
+                if inspect.iscoroutinefunction(fn):
+                    out = await fn(**args)
+                else:
+                    out = await asyncio.to_thread(fn, **args)
+            elif a.graph:
+                req=Ask(text=args["task"],graph=a.graph,allowed=list({k for n in a.graph.nodes for k in n.tools}),skills=list(skills),model=d.model,remoteOK=turn.remoteOK)
+                try:out=await execute(req,nested,children,budget=36-len(calls))
+                finally:calls.extend(nested)
+            else:
+                raise Problem("缺少工作流内容。")
+            if adapter and hasattr(adapter,'project_tool'):
+                out=adapter.project_tool(a.op,args,out)
+            return out
+        return Tool.from_schema(invoke,name=a.op,description=tool_description(a),json_schema=shape,takes_ctx=True,sequential=not safe or d.parallelism==1)
+    if 'context' in d.policies and not view.managed:step(**policy.hook(d,'context',f'使用 {len(history)} 轮历史，传入 {len(turn.history)} 轮。'))
+    enabled=sorted((a for a in d.abilities if not a.pinned),key=lambda x:x.op)
+    bound = [bind(a) for a in enabled]
+    messages=[];error=None;answer="";status='allow';attempts=0
+    adapter=contracts.get(d.contract)
+    extra={}
+    instructions='\n\n'.join([assembled(d),*view.extra]+([policy.inline.GUIDE] if index else []))
+    async with httpx2.AsyncClient(transport=Meter(d,calls,wire,step,emit,view,instructions)) as client:
+        sdk=AsyncOpenAI(api_key="local-relay",base_url="https://transport.invalid/v1",http_client=client,max_retries=0)
+        llm=OpenAIChatModel(models()[d.model],provider=OpenAIProvider(openai_client=sdk))
+        output_type=adapter.output_type if adapter else str
+        field=getattr(adapter,'text_field',None) if index and verification.params.parts else None
+        if field:
+            output_type=policy.inline.segmented_type(adapter.output_type,field)
+        if adapter and (d.parallelism>1 or field):
+            output_type=ToolOutput(output_type,name='final_result',sequential=True)
+        agent=Agent(llm,instructions=instructions,toolsets=[view.toolset(bound)],output_type=output_type,retries=1)
+        if adapter:
+            @agent.output_validator
+            def check_output(output):
+                if field:
+                    try:output=policy.inline.merge_parts(adapter.output_type,field,output)
+                    except ValueError:raise ModelRetry('请返回一组非空短句，每句只包含一个编号或完整的普通文本。')
+                notify("on_output_validate", contract=d.contract)
+                return adapter.validate(output,events)
+        try:
+            next_input=adapter.encode(turn.text,history) if adapter else turn.text
+            while True:
+                defaults = contract_settings.get(d.contract, adapter.settings) if adapter else {"max_tokens": 2200}
+                settings = {**defaults, **CUSTOM.get(d.model, {}).get("settings", {})}
+                if run:
+                    if run.options.model.max_output_tokens is not None:
+                        settings["max_tokens"] = run.options.model.max_output_tokens
+                    if run.options.model.temperature is not None:
+                        settings["temperature"] = run.options.model.temperature
+                result = await agent.run(
+                    next_input, message_history=prior,
+                    usage_limits=UsageLimits(request_limit=d.maxCalls, tool_calls_limit=d.maxTools),
+                    model_settings=settings,
+                )
+                candidate=adapter.text(result.output) if adapter else result.output
+                if not candidate.strip():raise Problem("模型返回空内容。")
+                declared=index.parse(candidate,events) if index else None
+                if declared:candidate=declared['text']
+                at=len(calls)
+                slot='context' if recall else 'reply'
+                replacement=None
+                try:
+                    issue=view.recall_issue(turn.text,candidate) if recall else ''
+                    verdict=None
+                    if issue:
+                        verdict=policy.Verdict(status='revise',reason=issue)
+                    elif proposal:
+                        slot='reply'
+                        verdict=await proposal.run(candidate,events)
+                        replacement=verdict.replacement
+                    if verification and (verdict is None or verdict.status=='allow'):
+                        if proposal:
+                            step(**policy.hook(d,'reply',verdict.reason,attempt=attempts+1,checks=cache_stats(calls[at:]),
+                                              draft=candidate if replacement else None))
+                        slot='verification'
+                        at=len(calls)
+                        emit({'pending':'逐项核对答复和工具回执'})
+                        verdict=await verification.run(replacement or candidate,events,declared)
+                        if index and not replacement and verdict.status=='allow':
+                            shorter,report=policy.inline.deduplicate(candidate,declared,verdict.proof)
+                            if shorter!=candidate and not (recall and view.recall_issue(turn.text,shorter)):
+                                # A transformation must still respect any domain reply contract.
+                                checked=await proposal.run(shorter,events) if proposal else None
+                                if not checked or (checked.status=='allow' and not checked.replacement):
+                                    replacement=shorter
+                                    verdict.proof=report
+                                    verdict.reason='已核对保留的结论，合并了重复引用。'
+                except execution.Deadline:
+                    raise
+                except Exception as exc:
+                    verdict=policy.Verdict(status='hold',reason='策略检查不可用，本轮暂停。'+type(exc).__name__)
+                if verdict is None:
+                    # No enabled reply hook produced a verdict. Return the model output unchanged.
+                    answer=candidate
+                    break
+                status=verdict.status
+                limit=verification.limit if slot=='verification' else proposal.limit if proposal else 1
+                if status=='revise' and (revised.get(slot,0)>=limit or len(wire["rounds"])>=d.maxCalls or len(calls)>=36):
+                    status='hold'
+                step(**policy.hook(d,slot,verdict.reason,status,attempt=attempts+1,checks=cache_stats(calls[at:]),
+                        **({'proof':verdict.proof} if verdict.proof else {}),
+                        draft=(replacement or candidate) if status!='allow' else candidate if slot=='reply' and replacement else None))
+                if status=='allow':
+                    answer=replacement or candidate
+                    break
+                if status=='hold':break
+                attempts+=1
+                revised[slot]=revised.get(slot,0)+1
+                if slot=='verification':
+                    # Evidence repair can only access tools explicitly safe for repeat reads.
+                    view.exhausted=getattr(view,'exhausted',set())|{a.op for a in d.abilities if not can_parallel(a)}
+                prior=result.all_messages()
+                next_input='内部校验反馈。上一稿还未发出。请结合本轮原始问题、工具回执和以下要求修正，再决定是否调用能力。'+verdict.reason
+            if status=='hold':
+                return dict(id=uuid.uuid4().hex[:12],revision=fingerprint(d.model_dump()),definition=d.model_dump(),text=turn.text,case=turn.case,answer='',events=events,wire=wire,usage=cache_stats(calls),history=len(history),messages=[],at=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-start,2),error=None,status='hold',attempts=attempts)
+            if run and time.monotonic() >= run.deadline:
+                raise execution.Deadline("turn")
+            if run and "reply" in d.options.steps:
+                if apply_step(d.options, "reply", answer, lambda value: bool(value.strip())) is not True:
+                    raise Problem("业务回复校验未通过。")
+            if adapter:extra["reply"]=adapter.render(result.output,answer)
+            messages=json.loads(result.new_messages_json())
+            if index or history_views:
+                # Only unwrap projections we actually created for this tool call.
+                # Business keys such as 'result', 'citations' or 'receipt' are opaque.
+                for msg in messages:
+                    for part in msg['parts']:
+                        if part['part_kind']=='tool-return':
+                            edit=history_views.get((part['tool_name'],part.get('tool_call_id')))
+                            if edit and part.get('content')==edit[0]:
+                                part['content']=edit[1]
+                        if part['part_kind']=='tool-call':
+                            if archive and part.get('tool_name')=='read_fields':
+                                part['args']='{}'
+                            if index and part.get('tool_name')=='final_result' and adapter:
+                                part['args']=adapter.render(result.output,answer)
+                        if index and part['part_kind']=='text' and msg['kind']=='response' and '[[' in str(part.get('content')):
+                            part['content']=answer
+            if attempts or replacement:
+                # Pydantic's internal output-tool placeholder isn't the visible answer.
+                messages=json.loads(ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[UserPromptPart(content=turn.text)]),ModelResponse(parts=[TextPart(content=answer)])]))
+            for m in messages:
+                m.pop('instructions',None);m.pop('instruction_parts',None)
+                m['parts']=[p for p in m['parts'] if p['part_kind']!='tool-availability-delta']
+            messages=[m for m in messages if m['parts']]
+            view.save(messages)
+            step(kind="output",name="最终答复",text=answer)
+        except Exception as exc:
+            root=exc
+            while not isinstance(root,Problem) and root.__cause__ and root.__cause__ is not root:
+                root=root.__cause__
+            error=str(root) if isinstance(root,Problem) else ("达到调用上限" if 'Limit' in type(exc).__name__ else '执行失败 · '+type(root).__name__)
+            step(kind="error",text=error,name="运行结束")
+    return dict(**extra,status='error' if error else status,attempts=attempts,id=uuid.uuid4().hex[:12],revision=fingerprint(d.model_dump()),definition=d.model_dump(),text=turn.text,case=turn.case,answer=answer,events=events,wire=wire,usage=cache_stats(calls),history=len(history),messages=messages,at=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-start,2),error=error)

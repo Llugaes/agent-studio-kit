@@ -1,0 +1,817 @@
+{
+  "$defs": {
+    "Ability": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Op",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "skill",
+            "mcp",
+            "local",
+            "workflow"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 96,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "maxLength": 1300,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "body": {
+          "default": "",
+          "maxLength": 12000,
+          "title": "Body",
+          "type": "string"
+        },
+        "pinned": {
+          "default": false,
+          "title": "Pinned",
+          "type": "boolean"
+        },
+        "returns": {
+          "default": "",
+          "maxLength": 600,
+          "title": "Returns",
+          "type": "string"
+        },
+        "avoid": {
+          "default": "",
+          "maxLength": 600,
+          "title": "Avoid",
+          "type": "string"
+        },
+        "skillVersion": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Skillversion"
+        },
+        "domain": {
+          "default": "",
+          "maxLength": 50,
+          "pattern": "^[^\\r\\n]*$",
+          "title": "Domain",
+          "type": "string"
+        },
+        "graph": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Graph"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "op",
+        "kind",
+        "name",
+        "description"
+      ],
+      "title": "Ability",
+      "type": "object"
+    },
+    "Binding": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,59}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "maxProperties": 15,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "Binding",
+      "type": "object"
+    },
+    "Block": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 11000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "text"
+      ],
+      "title": "Block",
+      "type": "object"
+    },
+    "ContextOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "input_limit": {
+          "anyOf": [
+            {
+              "minimum": 128,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Limit"
+        },
+        "receipts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReceiptOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history": {
+          "$ref": "#/$defs/HistoryOptions"
+        }
+      },
+      "title": "ContextOptions",
+      "type": "object"
+    },
+    "Edge": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Source",
+          "type": "string"
+        },
+        "target": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Target",
+          "type": "string"
+        },
+        "port": {
+          "default": "next",
+          "enum": [
+            "next",
+            "yes",
+            "no"
+          ],
+          "title": "Port",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "target"
+      ],
+      "title": "Edge",
+      "type": "object"
+    },
+    "Graph": {
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1",
+          "default": "1",
+          "title": "Version",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 90,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/Node"
+          },
+          "maxItems": 32,
+          "title": "Nodes",
+          "type": "array"
+        },
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/Edge"
+          },
+          "maxItems": 65,
+          "title": "Edges",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "nodes",
+        "edges"
+      ],
+      "title": "Graph",
+      "type": "object"
+    },
+    "HistoryOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "manual",
+            "off",
+            "segmented"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "keep_first": {
+          "default": 1,
+          "maximum": 10000,
+          "minimum": 0,
+          "title": "Keep First",
+          "type": "integer"
+        },
+        "keep_recent": {
+          "default": 6,
+          "maximum": 10000,
+          "minimum": 0,
+          "title": "Keep Recent",
+          "type": "integer"
+        },
+        "block_size": {
+          "default": 12,
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Block Size",
+          "type": "integer"
+        },
+        "compress": {
+          "$ref": "#/$defs/SummaryOptions"
+        },
+        "preserve": {
+          "items": {
+            "enum": [
+              "questions",
+              "evidence",
+              "references"
+            ],
+            "type": "string"
+          },
+          "title": "Preserve",
+          "type": "array"
+        }
+      },
+      "title": "HistoryOptions",
+      "type": "object"
+    },
+    "ModelOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "timeout_s": {
+          "default": 60,
+          "exclusiveMinimum": 0,
+          "title": "Timeout S",
+          "type": "number"
+        },
+        "retries": {
+          "default": 0,
+          "maximum": 5,
+          "minimum": 0,
+          "title": "Retries",
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Output Tokens"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "maximum": 2,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature"
+        }
+      },
+      "title": "ModelOptions",
+      "type": "object"
+    },
+    "Node": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "input",
+            "agent",
+            "branch",
+            "tool",
+            "transform",
+            "output"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 60,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "prompt": {
+          "default": "",
+          "maxLength": 5000,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Tools",
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "title": "Skills",
+          "type": "array"
+        },
+        "model": {
+          "default": "inherit",
+          "maxLength": 100,
+          "title": "Model",
+          "type": "string"
+        },
+        "limit": {
+          "default": 6,
+          "maximum": 14,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name"
+      ],
+      "title": "Node",
+      "type": "object"
+    },
+    "ReceiptOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "threshold": {
+          "default": 1300,
+          "maximum": 32000,
+          "minimum": 500,
+          "title": "Threshold",
+          "type": "integer"
+        },
+        "preview": {
+          "default": 1150,
+          "maximum": 8000,
+          "minimum": 250,
+          "title": "Preview",
+          "type": "integer"
+        },
+        "page": {
+          "default": 3500,
+          "maximum": 12000,
+          "minimum": 500,
+          "title": "Page",
+          "type": "integer"
+        },
+        "stable": {
+          "default": false,
+          "title": "Stable",
+          "type": "boolean"
+        },
+        "prioritize": {
+          "default": true,
+          "title": "Prioritize",
+          "type": "boolean"
+        },
+        "keep_by_tool": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Keep By Tool",
+          "type": "object"
+        }
+      },
+      "title": "ReceiptOptions",
+      "type": "object"
+    },
+    "RuntimeOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "turn_timeout_s": {
+          "default": 180,
+          "exclusiveMinimum": 0,
+          "title": "Turn Timeout S",
+          "type": "number"
+        },
+        "model": {
+          "$ref": "#/$defs/ModelOptions"
+        },
+        "tools": {
+          "$ref": "#/$defs/ToolOptions"
+        },
+        "context": {
+          "$ref": "#/$defs/ContextOptions"
+        },
+        "steps": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "history",
+              "plan",
+              "material",
+              "compress",
+              "validate",
+              "receipt",
+              "fit",
+              "tools",
+              "stop",
+              "reply",
+              "merge"
+            ]
+          },
+          "title": "Steps",
+          "type": "object"
+        }
+      },
+      "title": "RuntimeOptions",
+      "type": "object"
+    },
+    "SummaryOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Output Tokens"
+        },
+        "timeout_s": {
+          "default": 60,
+          "exclusiveMinimum": 0,
+          "title": "Timeout S",
+          "type": "number"
+        },
+        "retry_s": {
+          "default": 30,
+          "exclusiveMinimum": 0,
+          "title": "Retry S",
+          "type": "number"
+        },
+        "retries": {
+          "default": 2,
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Retries",
+          "type": "integer"
+        },
+        "parallelism": {
+          "default": 2,
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Parallelism",
+          "type": "integer"
+        }
+      },
+      "title": "SummaryOptions",
+      "type": "object"
+    },
+    "ToolLimit": {
+      "additionalProperties": false,
+      "properties": {
+        "max_calls": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Calls"
+        },
+        "timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout S"
+        },
+        "parallelism": {
+          "anyOf": [
+            {
+              "maximum": 4,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parallelism"
+        }
+      },
+      "title": "ToolLimit",
+      "type": "object"
+    },
+    "ToolOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "timeout_s": {
+          "default": 30,
+          "exclusiveMinimum": 0,
+          "title": "Timeout S",
+          "type": "number"
+        },
+        "business_calls": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Business Calls"
+        },
+        "helper_calls": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Helper Calls"
+        },
+        "by_name": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ToolLimit"
+          },
+          "title": "By Name",
+          "type": "object"
+        },
+        "rules": {
+          "items": {
+            "enum": [
+              "reuse_stable_reads",
+              "finish_on_no_progress",
+              "reserve_final_answer"
+            ],
+            "type": "string"
+          },
+          "title": "Rules",
+          "type": "array"
+        }
+      },
+      "title": "ToolOptions",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "options": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RuntimeOptions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "quoteToolText": {
+      "default": false,
+      "title": "Quotetooltext",
+      "type": "boolean"
+    },
+    "parallelism": {
+      "default": 1,
+      "maximum": 4,
+      "minimum": 1,
+      "title": "Parallelism",
+      "type": "integer"
+    },
+    "contract": {
+      "anyOf": [
+        {
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,59}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Contract"
+    },
+    "policies": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Binding"
+      },
+      "maxProperties": 10,
+      "title": "Policies",
+      "type": "object"
+    },
+    "version": {
+      "const": "agent.v3",
+      "default": "agent.v3",
+      "title": "Version",
+      "type": "string"
+    },
+    "model": {
+      "default": "chat",
+      "title": "Model",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 90,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "purpose": {
+      "maxLength": 500,
+      "minLength": 1,
+      "title": "Purpose",
+      "type": "string"
+    },
+    "blocks": {
+      "items": {
+        "$ref": "#/$defs/Block"
+      },
+      "maxItems": 32,
+      "minItems": 1,
+      "title": "Blocks",
+      "type": "array"
+    },
+    "abilities": {
+      "items": {
+        "$ref": "#/$defs/Ability"
+      },
+      "maxItems": 42,
+      "title": "Abilities",
+      "type": "array"
+    },
+    "maxCalls": {
+      "default": 8,
+      "maximum": 16,
+      "minimum": 1,
+      "title": "Maxcalls",
+      "type": "integer"
+    },
+    "maxTools": {
+      "default": 7,
+      "maximum": 24,
+      "minimum": 0,
+      "title": "Maxtools",
+      "type": "integer"
+    },
+    "memoryTurns": {
+      "default": 6,
+      "maximum": 16,
+      "minimum": 0,
+      "title": "Memoryturns",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "name",
+    "purpose",
+    "blocks"
+  ],
+  "title": "Definition",
+  "type": "object"
+}
