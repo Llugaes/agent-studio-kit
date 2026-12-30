@@ -329,7 +329,7 @@ asyncio.run(main())
 
 ### 复用业务已有的分块缓存
 
-已有按块存储、租约和成本账本的服务可以用 `agent_runtime.segment_cache.SegmentQueue`。这个扩展使用 3.0.0 的分段和摘要校验接口，随本分支源码提供。每个进程共用一个队列，在请求中传入已授权的历史和当前会话的缓存快照。
+已有按块存储、租约和成本账本的服务可以用 `agent_runtime.segment_cache.SegmentQueue`。从 3.1.0 起，安装运行库即可使用这个队列。它沿用 3.0.0 的分段和摘要校验接口。每个进程共用一个队列，在请求中传入已授权的历史和当前会话的缓存快照。
 
 ```python
 from agent_runtime import segmented_history

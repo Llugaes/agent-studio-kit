@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运行参数](configuration.md) · [上下文压缩](context.md)
 
-本文使用 `leap-agent-studio-runtime 3.0.0`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
+本文使用 `leap-agent-studio-runtime 3.1.0`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
 
 [安装](#1-安装到项目环境) · [真实模型和工具](#2-连接模型并注册业务工具) · [会话](#3-决定谁保存对话) · [审批与状态](#4-处理工具权限与结果) · [排错](#5-常见接入问题)
 
@@ -15,7 +15,7 @@
 | macOS / Linux | `python3 -m venv .venv` | `source .venv/bin/activate` |
 | Windows PowerShell | `python -m venv .venv` | `.\.venv\Scripts\Activate.ps1` |
 
-临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.0.0"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
+临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.1.0"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
 
 ```toml
 [build-system]
@@ -27,7 +27,7 @@ name = "inventory-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "leap-agent-studio-runtime==3.0.0",
+    "leap-agent-studio-runtime==3.1.0",
 ]
 
 [tool.setuptools]
@@ -40,7 +40,7 @@ python -m pip check
 python -c "import agent_runtime; print(agent_runtime.__version__, agent_runtime.__file__)"
 ```
 
-确认版本为 `3.0.0`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.0.0"`。SQLite 使用标准库。
+确认版本为 `3.1.0`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.1.0"`。SQLite 使用标准库。
 
 ## 2. 连接模型并注册业务工具
 
@@ -221,4 +221,4 @@ if __name__ == "__main__":
 | 工具超时、调用次数与预期不符 | 对照[参数表和实际计数](configuration.md)，将整轮剩余时间、单工具限制、字段补读与模型重试一起计算 |
 | 聊了多轮却没有摘要 | 对照[压缩排查表](context.md#排查摘要状态)，核对入口、触发条件、后台任务与 `external` 参数 |
 
-从旧版 `agent-studio-runtime` 迁移时，两个发行包都会安装到 `agent_runtime` 目录。请先替换依赖来源，更新锁文件和构建步骤，在干净环境中重新安装。检查旧代码用到的示例工具、技能和专用组件。3.0.0 的项目工具目录初始为空，需要业务显式注册模型与工具。
+从旧版 `agent-studio-runtime` 迁移时，两个发行包都会安装到 `agent_runtime` 目录。请先替换依赖来源，更新锁文件和构建步骤，在干净环境中重新安装。检查旧代码用到的示例工具、技能和专用组件。从 3.0.0 起，项目工具目录初始为空，需要业务显式注册模型与工具。

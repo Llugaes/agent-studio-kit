@@ -26,6 +26,7 @@ postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.urls]
 Repository = "https://github.com/Llugaes/agent-studio-kit"
+Changelog = "https://github.com/Llugaes/agent-studio-kit/blob/main/CHANGELOG.md"
 Issues = "https://github.com/Llugaes/agent-studio-kit/issues"
 
 [tool.setuptools]
