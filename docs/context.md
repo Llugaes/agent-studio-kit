@@ -327,6 +327,28 @@ asyncio.run(main())
 
 `history.material(block)` 可单独生成默认材料，`history.validate(block, summaries)` 可单独校验候选。上面的 `history.compress` 已包含这两步。使用纯函数时，由业务负责调度、去重、缓存隔离、失效和超时。需要这些能力时优先用 `sessions.prepare_history` 和 worker。
 
+### 复用业务已有的分块缓存
+
+已有按块存储、租约和成本账本的服务可以用 `agent_runtime.segment_cache.SegmentQueue`。这个扩展使用 3.0.0 的分段和摘要校验接口，随本分支源码提供。每个进程共用一个队列，在请求中传入已授权的历史和当前会话的缓存快照。
+
+```python
+from agent_runtime import segmented_history
+from agent_runtime.segment_cache import CachedBlock, SegmentQueue
+
+queue = SegmentQueue(segmented_history(), claim=claim, save=save, measure=measure)
+cached = {key: CachedBlock(summary, retry_at, truncated)
+          for key, summary, retry_at, truncated in read_cache(owner)}
+ready = queue.prepare_history(
+    owner, rows, cached, cache_key=source_key, generate=generate, model=model,
+)
+```
+
+`ready` 直接返回以整数轮号为键的摘要映射。传给 `history.compose` 时将键转成字符串。每次准备历史最多启动一个后台任务。遇到长度截断，退避期间仍可处理后续块，退避结束后对原块二分，子块独立缓存。单行截断按原块退避。进程停止时调用 `await queue.drain()`。
+
+- `source_key(material)` 和异步的 `generate(material)` 接收轮号、原问、原答三元组列表。键要覆盖权限、模型、连接和材料。后台任务在独立的上下文中运行，请显式绑定模型连接和超时。生成器返回带 `usage` 的聊天回包，只有 `finish_reason="stop"` 且模型和摘要校验通过才采纳。
+- `claim(owner, key, lease, now)` 原子认领，返回已有尝试列表，已完成或租约有效时返回 `None`。`save(owner, key, lease, summaries, attempts, retry_at)` 仅在租约仍匹配时保存并返回成功标志。两个同步函数运行在线程池中。时间戳单位为秒。
+- `measure(usage, elapsed_ms)` 返回每次尝试要额外记录的字段，调用失败时需兼容 `usage=None`。摘要无效或截断时仍记录尝试，`summaries` 为 `None`。可选的 `include(row)` 在分块后筛选待摘要的行，读取已有完整块时沿用原缓存。
+
 ## 排查摘要状态
 
 托管会话用 `await sessions.compression_status(session_id)`。自管历史用 `await cache.compression_status(session_id, external=True)`。`pending` 表示还有任务，`blocks` 是已缓存的分段块数，`through` 是已覆盖到的轮号，`last` 中有最近一次的 `applied`、`error` 和模型 `usage` 等信息。首次运行时 `last` 可能是 `None`，累计摘要请看 `through`。
