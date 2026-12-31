@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [业务接入](integration.md) · [上下文压缩](context.md)
 
-以下默认值以 3.1.0 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
+以下默认值以 3.2.0 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
 
 | 想控制什么 | 设置位置 |
 | --- | --- |
@@ -90,7 +90,7 @@ print(result["runtime"])
 | `model` | `"chat"` | 已注册的模型键。实例构建参数 `model=` 可以改选另一个已注册键 |
 | `abilities` | `[]`，最多 42 项 | 常用写法为 `[project.catalog()["inventory"]]`。可以绑定本地工具、MCP、技能及工作流 |
 | `maxCalls` | 8，1–16 | 每轮前台实际模型请求上限。模型重试、嵌套推理和额外的模型检查都会消耗次数。后台摘要单独统计 |
-| `maxTools` | 7，0–24 | 每轮顶层业务工具与辅助工具合计。设为 0 时只允许模型答复 |
+| `maxTools` | 7，0–24 | 每轮顶层业务工具、辅助工具与 Skill 加载合计。设为 0 时只允许模型答复 |
 | `parallelism` | 1，1–4 | 一轮中的工具并发上限。本地和 MCP 工具须声明 `parallel_safe=True` 且为安全只读操作。写操作串行执行 |
 | `memoryTurns` | 6，0–16 | 普通历史的近期窗口，0 表示停用普通历史。分段模式要求大于 0，分块和保留数量另由分段策略控制 |
 | `quoteToolText` | `False` | 将纯文本工具回执作为引用资料呈现给模型 |
@@ -119,6 +119,7 @@ print(result["runtime"])
 | --- | --- | --- |
 | `ToolOptions.timeout_s` | 30 | 每次业务工具实际执行的等待上限 |
 | `business_calls`、`helper_calls` | 各为 `None` | 分别限制业务和辅助请求，省略时共用总额度，0 表示该类零次 |
+| `skill_calls`、`skill_mode` | 4、`"individual"` | 限制按需加载次数，`"catalog"` 将动态规则聚合到 `load_skill` |
 | `by_name` | `{}` | 工具 ID 到 `ToolLimit` 的映射。`timeout_s` 是该业务工具单次执行超时，`max_calls` 是每轮调用上限，`parallelism` 是该工具并发上限（1–4） |
 | `rules` | `[reserve_final_answer()]` | 传入新列表时列出所有希望保留的规则。`[]` 关闭这组可选规则 |
 
@@ -136,6 +137,54 @@ print(result["runtime"])
 - `reserve_final_answer()` 在最后一次模型请求或总工具预算耗尽时收起业务工具，给模型一次答复机会。`maxCalls=1` 时第一次就会收尾。
 - `reuse_stable_reads()` 对注册为 `access="read", stable=True` 的工具生效。同一轮请求相同工具和参数时复用前次依据，提示模型查看已有结果。重复请求仍占工具次数。仅对一轮内结果可复用的查询开启。
 - `finish_on_no_progress()` 在稳定读连续两次未带来新结果时引导收尾。它依据稳定读的重复请求或相同结果计数。
+
+对结果中含动态查询词或时间戳的稳定读，可以在注册本地或 MCP 工具时传入 `progress_key=lambda result: result["matches"]`，由宿主指定有业务意义的可序列化结果。该值只参与进展判断，相同参数的复用仍按工具和参数决定。需要三条规则同时生效时传 `rules=[reuse_stable_reads(), finish_on_no_progress(), reserve_final_answer()]`。
+
+## 按需加载 Skill
+
+常驻 Skill 用 `Ability(kind="skill", pinned=True, ...)`，从第一步起放入系统指令。动态 Skill 默认按各自的 `op` 调用。下面的配置让模型从一个入口按 ID 加载，给读取规则和查询业务分别分配额度。
+
+```python
+from agent_runtime import Ability, ToolOptions, agentic
+
+definition.abilities.append(Ability(
+    op="stock_rule", kind="skill", name="库存口径", skillVersion=2,
+    description="说明可用量如何计算", avoid="价格问题请查报价",
+    body="报出可用量时同时说明单位。",
+))
+options = agentic(tools=ToolOptions(skill_mode="catalog", skill_calls=2, business_calls=1))
+runtime = project.runtime(definition, options=options)
+```
+
+目录只列出当前可读且选中的规则。宿主在 `authorize` 和会话权限中按原始 `op` 授权。模型调用 `load_skill(skill_id="stock_rule")` 后可见正文。本轮重复请求同版本只收到提示，每次请求仍计次。用 `result["runtime"]["skill"]` 查看加载次数。新轮次按当前授权重新加载；旧的工具回执中只保留提示。常驻规则在发包前检查授权。
+
+本地和 MCP 工具的 JSON Schema 参数错误在执行前返回字段与约束，每轮最多一次模型纠正机会。错误尝试也占工具预算，纠正要留出工具和模型次数。观察事件的 `category` 可区分 `retryable_input_error`、`upstream_failure`、`access_denied`、`pending` 和 `unknown`。写操作结果未知时用托管会话的 `reconcile` 提交已核实的结果。
+
+## 跟踪模型、工具与压缩步骤
+
+`Project(observe=...)` 的回调签名为 `fn(event, **attrs)`。用 `turn_id` 和 `step_id` 关联步骤。`after_model_call` 返回原始 `provider_response_id`、用量、耗时和结束原因，普通用量记录沿用散列 `responseKey`。OpenTelemetry 的 `agent.turn`、`agent.model`、`agent.tool`、`agent.fit` 和 `agent.compression` 只记录元数据。
+
+完整快照默认关闭。需要核对发包时，给宿主指定同步回调，按元数据采样后再复制，脱敏后交给自己的队列。回调失败只影响采集。示例只记录角色和请求结构。
+
+```python
+from agent_runtime import Project, TraceSink
+from queue import SimpleQueue
+
+records = SimpleQueue()
+
+def redact(record):
+    request = record.get("request", {})
+    return {
+        "turn": record["turn_id"], "step": record["step_id"],
+        "roles": [m["role"] for m in request.get("messages", [])],
+        "tools": [t["function"]["name"] for t in request.get("tools", [])],
+    }
+
+sink = TraceSink(records.put, select=lambda meta: meta["kind"] == "model", redact=redact)
+project = Project("revision-2", trace_sink=sink)
+```
+
+完整记录可以含模型请求和公开答复、工具参数和回执、裁剪前后的消息。回调应快速返回，耗时写入由宿主异步处理。自管分块队列可向 `SegmentQueue` 传入 `trace_sink`，在 `prepare_history` 传业务生成的 `turn_id`，该 ID 会传入隔离的压缩任务。
 
 ## 输入和工具预览
 

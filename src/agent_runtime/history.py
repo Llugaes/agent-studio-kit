@@ -44,8 +44,9 @@ def compose(rows, summaries=None, *, reference=None, policy=None):
         if "evidence" in policy.preserve:
             raw["past_only"] = row.get("past_only", row.get("observations", []))
         entry = raw
-        if str(seq) in summaries:
-            entry = {**raw, "answer_summary": summaries[str(seq)]}
+        summary = summaries.get(str(seq), summaries.get(seq))
+        if summary is not None:
+            entry = {**raw, "answer_summary": summary}
             del entry["answer"]
             if "questions" not in policy.preserve:
                 del entry["user"]
@@ -54,12 +55,41 @@ def compose(rows, summaries=None, *, reference=None, policy=None):
             quoted = raw
     if reference is not None and quoted is None:
         raise ValueError("Unavailable history reference")
+    if policy.layout == "messages":
+        return _messages(data, quoted, policy)
     if not data:
         return ""
     payload = {"history": data}
     if quoted is not None:
         payload["referenced"] = quoted
     return compact(payload)
+
+
+def _messages(data, quoted, policy):
+    """Keep completed blocks stable. Append raw pairs without closing a shared JSON array."""
+    messages = []
+    block = []
+    def flush():
+        if block:
+            messages.append(dict(role="user", content=compact({"history": block})))
+            block.clear()
+
+    for entry in data:
+        if "answer_summary" in entry:
+            block.append(entry)
+            if len(block) == policy.block_size:
+                flush()
+            continue
+        flush()
+        messages.append(dict(role="user", content=entry["user"]))
+        answer = entry["answer"]
+        if entry.get("past_only"):
+            answer += "\n" + compact({"seq": entry["seq"], "past_only": entry["past_only"]})
+        messages.append(dict(role="assistant", content=answer))
+    flush()
+    if quoted is not None:
+        messages.append(dict(role="user", content=compact({"referenced": quoted})))
+    return messages
 
 
 def material(rows):

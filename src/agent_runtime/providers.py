@@ -5,6 +5,7 @@ import asyncio, hashlib, os
 import httpx
 from contextvars import ContextVar
 from .registry import CatalogMap, notify
+from . import tracing
 
 # Optional in-process test observer. Only the host running an isolated evaluation installs it.
 evaluation_observer=ContextVar("evaluation_observer",default=None)
@@ -13,6 +14,7 @@ ROOT=Path(__file__).resolve().parent
 CUSTOM=CatalogMap("providers")
 class Problem(Exception):pass
 class ContextOverflow(Problem):pass
+class AccessDenied(Problem):pass
 
 def check_context_error(data):
     error = data.get('error') if isinstance(data,dict) else None
@@ -38,21 +40,26 @@ def visible_answer(text):
     return tail.strip() if tail!=text else text
 
 async def completion(key,body,calls,stage):
-    notify("before_model_call", provider=key, stage=stage)
-    try:
-        from .execution import current
-        run = current.get()
-        if run:
-            response = await run.model(lambda: _completion(key, body, calls, stage), stage)
-        else:
-            response = await _completion(key,body,calls,stage)
-    except BaseException as exc:
-        notify("after_model_call", provider=key, stage=stage, error=type(exc).__name__)
-        raise
-    notify("after_model_call", provider=key, stage=stage, response_key=calls[-1]["responseKey"])
-    return response
+    from .execution import current
+    run = current.get()
 
-async def _completion(key,body,calls,stage):
+    async def attempt():
+        start_time = monotonic()
+        with tracing.step("model", provider=key, stage=stage) as trace:
+            notify("before_model_call", provider=key, stage=stage)
+            try:
+                return await _completion(key, body, calls, stage, trace)
+            except BaseException as exc:
+                trace.meta["error"] = type(exc).__name__
+                raise
+            finally:
+                trace.meta["ms"] = round(1000 * (monotonic() - start_time), 3)
+                notify("after_model_call", **trace.meta)
+
+    return await run.model(attempt, stage) if run else await attempt()
+
+
+async def _completion(key,body,calls,stage,trace):
     if key not in models():raise Problem("所选模型未连接，请先配置连接。")
     model=models()[key]
     start=monotonic()
@@ -65,6 +72,7 @@ async def _completion(key,body,calls,stage):
         from copy import deepcopy
         send = CUSTOM[key]["send"]
         request = {**deepcopy(body), "model":model, "stream":False}
+        trace.capture(request=request)
         data = send(request) if inspect.iscoroutinefunction(send) else await asyncio.to_thread(send,request)
         if inspect.isawaitable(data):
             data = await data
@@ -74,6 +82,7 @@ async def _completion(key,body,calls,stage):
         if conf["gpt"]:
             if "max_tokens" in req:req["max_completion_tokens"]=req.pop("max_tokens")
             req.pop("temperature",None)
+        trace.capture(request=req)
         try:
             from .execution import current
             run = current.get()
@@ -89,6 +98,7 @@ async def _completion(key,body,calls,stage):
             if run and isinstance(error, httpx.TransportError):
                 raise
             raise Problem("模型接口不可达或响应格式无效。") from error
+    trace.meta["provider_response_id"] = data.get("id")
     check_context_error(data)
     if data.get("error"):raise Problem("模型服务返回错误。")
     if not data.get("choices"):raise Problem("模型未返回结果")
@@ -98,10 +108,15 @@ async def _completion(key,body,calls,stage):
     read=norm((u.get('prompt_tokens_details') or {}).get('cached_tokens'))
     if read is not None and (i is None or read>i):read=None
     calls.append(dict(stage=stage,responseKey=hashlib.sha256(data['id'].encode()).hexdigest()[:16] if data.get('id') else None,model=data.get("model") or model,input=i,output=o,read=read,ms=round(1000*(monotonic()-start))))
+    trace.meta.update(response_key=calls[-1]["responseKey"], input=i, output=o, read=read,
+                      finish_reason=data["choices"][0].get("finish_reason"))
     if data["choices"][0].get("finish_reason")=="length":raise Problem("模型输出达到上限，请缩小本次修改范围。")
     for choice in data["choices"]:
         m=choice.get("message") or {}
         if 'content' in m:m['content']=visible_answer(m['content'])
+    message = data["choices"][0].get("message") or {}
+    if trace.payload is not None:
+        trace.capture(response={k: message[k] for k in ("content", "tool_calls", "role", "refusal") if k in message})
     return data
 
 if os.environ.get("OPENAI_API_KEY"):

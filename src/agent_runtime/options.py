@@ -63,6 +63,8 @@ class ToolOptions(Settings):
     timeout_s: Seconds = 30
     business_calls: Count | None = None
     helper_calls: Count | None = None
+    skill_calls: Count = Field(default=4, exclude_if=lambda v: v == 4)
+    skill_mode: Literal["individual", "catalog"] = Field(default="individual", exclude_if=lambda v: v == "individual")
     by_name: dict[str, ToolLimit] = Field(default_factory=dict)
     rules: list[Rule] = Field(default_factory=lambda: [reserve_final_answer()])
 
@@ -96,6 +98,7 @@ def shorten_answers(**settings):
 
 class HistoryOptions(Settings):
     mode: Literal["auto", "manual", "off", "segmented"] = "auto"
+    layout: Literal["packed", "messages"] = Field(default="packed", exclude_if=lambda v: v == "packed")
     keep_first: Count = 1
     keep_recent: Count = 6
     block_size: int = Field(12, ge=1, le=256)
@@ -194,6 +197,13 @@ def resolve(definition, project, options):
             continue
         validated = RuntimeOptions.model_validate(layer)
         explicit = validated.model_dump(exclude_unset=True)
+        # Wire-compatible defaults are omitted from serialized v3 definitions.
+        # An explicitly supplied default still overrides an earlier options layer.
+        if "tools" in explicit:
+            for name in {"skill_calls", "skill_mode"} & validated.tools.model_fields_set:
+                explicit["tools"][name] = getattr(validated.tools, name)
+        if "history" in explicit.get("context", {}) and "layout" in validated.context.history.model_fields_set:
+            explicit["context"]["history"]["layout"] = validated.context.history.layout
         _overlay(values, explicit)
 
         def mark(data, prefix="", source=label):

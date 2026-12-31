@@ -1,5 +1,16 @@
 # 更新日志
 
+## 3.2.0 · 2027-01-01
+
+- **Skill**　按需加载与业务查询分开计数。支持授权目录、同轮版本去重和常驻规则。小窗口优先精简旧回执与旧轮次，保护本轮问题、规则和最新依据。
+- **工具纠错**　本地与 MCP 的参数校验失败可在预算内纠正一次，区分错参、权限拒绝、上游故障和写入结果未知。
+- **结构化答复**　支持原生 JSON Schema 和 EBNF。工具与约束无法同发的模型可选分阶段收尾。已有协议继续使用 `final_result`。[协议与示例](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.0/docs/integration.md)
+- **诊断**　模型、工具、输入裁剪与后台压缩可以按轮次和步骤关联。通过观察回调读取供应商响应 ID，按需启用可过滤和脱敏的快照。
+- **上下文**　分块摘要可搭配原生问答消息追加。原来的 JSON 布局仍是默认值。[上下文说明](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.0/docs/context.md)
+- **停止条件**　稳定只读工具可指定判断新进展的字段，减少重复检索。通过 `stop_reason` 查看收尾原因。
+
+将依赖锁定到 `leap-agent-studio-runtime==3.2.0` 并刷新锁文件。启用 `agentic()` 且动态规则较多的应用请核对 `skill_calls`，默认每轮 4 次，所有工具仍共享 `maxTools`。原先自行给输出工具叠加文法的应用应在协议中选择原生模式。多步操作先按原版本处理完在途请求，再切换配置。[运行参数](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.0/docs/configuration.md)
+
 ## 3.1.0 · 2026-12-30
 
 ### 新功能

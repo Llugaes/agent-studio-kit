@@ -33,6 +33,9 @@ class Execution:
         self.max_tools = definition.maxTools
         self.attempts = 0
         self.used = {"business": 0, "helper": 0}
+        self.skills = {a.op for a in definition.abilities if a.kind == "skill" and not a.pinned}
+        if self.skills:
+            self.used["skill"] = 0
         self.events = []
         self.semaphores = {
             op: asyncio.Semaphore(limit.parallelism)
@@ -44,10 +47,15 @@ class Execution:
         self.events.append(dict(phase=phase, **fields))
         notify("runtime_budget", phase=phase, **fields)
 
+    def category(self, op):
+        if op in self.skills:
+            return "skill"
+        return "helper" if op in HELPERS else "business"
+
     def allowed(self, op, seen):
-        category = "helper" if op in HELPERS else "business"
+        category = self.category(op)
         tools = self.options.tools
-        quota = tools.helper_calls if category == "helper" else tools.business_calls
+        quota = getattr(tools, category + "_calls")
         limit = tools.by_name.get(op)
         return (
             sum(self.used.values()) < self.max_tools
@@ -62,7 +70,7 @@ class Execution:
     def reserve(self, op, seen):
         if not self.allowed(op, seen):
             raise Problem("已用完工具调用预算 · " + op)
-        category = "helper" if op in HELPERS else "business"
+        category = self.category(op)
         self.used[category] += 1
         self.record(category, op=op, number=self.used[category])
 

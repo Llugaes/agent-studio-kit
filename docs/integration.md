@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运行参数](configuration.md) · [上下文压缩](context.md)
 
-本文使用 `leap-agent-studio-runtime 3.1.0`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
+本文使用 `leap-agent-studio-runtime 3.2.0`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
 
 [安装](#1-安装到项目环境) · [真实模型和工具](#2-连接模型并注册业务工具) · [会话](#3-决定谁保存对话) · [审批与状态](#4-处理工具权限与结果) · [排错](#5-常见接入问题)
 
@@ -15,7 +15,7 @@
 | macOS / Linux | `python3 -m venv .venv` | `source .venv/bin/activate` |
 | Windows PowerShell | `python -m venv .venv` | `.\.venv\Scripts\Activate.ps1` |
 
-临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.1.0"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
+临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.2.0"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
 
 ```toml
 [build-system]
@@ -27,7 +27,7 @@ name = "inventory-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "leap-agent-studio-runtime==3.1.0",
+    "leap-agent-studio-runtime==3.2.0",
 ]
 
 [tool.setuptools]
@@ -40,7 +40,7 @@ python -m pip check
 python -c "import agent_runtime; print(agent_runtime.__version__, agent_runtime.__file__)"
 ```
 
-确认版本为 `3.1.0`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.1.0"`。SQLite 使用标准库。
+确认版本为 `3.2.0`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.2.0"`。SQLite 使用标准库。
 
 ## 2. 连接模型并注册业务工具
 
@@ -209,6 +209,46 @@ if __name__ == "__main__":
 | `rejected` / `cancelled` | 该请求已结束。新问题使用新请求 ID |
 
 写工具可以从 `operation_key.get()`（从 `agent_runtime` 导入 `operation_key`） 取得本次操作标识，作为下游幂等键。审批人的 `actor` 来自业务认证。绑定、参数校验、权限或会话冲突也可能直接抛出异常，服务入口需要处理异常和返回状态两种情况。
+
+## 结构化答复与工具共用
+
+已有 `OutputContract` 默认用 `final_result`。需要供应商原生 JSON Schema 时，给协议设置 `mode="native"`。SDK 通过 Pydantic AI 的 `NativeOutput` 生成 `response_format`。也可以直接交给协议 `NativeOutput(Reply)`，或在原生模式用 `settings["response_format"]` 传完整的 JSON Schema 参数。宿主始终按自己的输出类型校验结果。
+
+```python
+from pydantic import BaseModel
+from pydantic_ai import ModelRetry
+from agent_runtime import OutputContract
+
+class Reply(BaseModel):
+    quantity: int | None
+
+def check_stock(output, events):
+    reads = [e for e in events if e.get("op") == "inventory" and e["kind"] == "local"]
+    if not reads or output.quantity != reads[-1]["result"]["quantity"]:
+        raise ModelRetry("请依据本轮库存查询的 quantity 作答。")
+    return output
+
+project.register_contract("stock_reply", OutputContract(
+    output_type=Reply,
+    mode="native",
+    constraint_phase="final",
+    validate=check_stock,
+    text=lambda output: output.model_dump_json(),
+    render=lambda output, text: output.model_dump(),
+))
+definition.contract = "stock_reply"
+```
+
+示例适用于必须先查库存的提问，假设工具返回含 `quantity` 的字典。对允许空字段的合同，让 `text` 返回完整 JSON 文本，`reply` 保留对象和 `null`。模型达到输出上限时本次调用失败。字段关系、必查工具和证据有效性由业务在 `validate` 检查。
+
+| `constraint_phase` | 请求行为 |
+| --- | --- |
+| `"always"`，默认 | 每次同时传约束和可用工具。先用只有工具才知道的随机值核对模型确实能选工具 |
+| `"final"` | 工具阶段由模型决定是否查询。工具用完、达到收尾条件或剩最后一次机会时，只发送输出约束。若模型提前返回文本，丢弃草稿，用本轮已知内容再请求一次受约束答复 |
+
+两阶段都受模型次数和时限约束。只需查询一次时，设置 `ToolOptions(business_calls=1)` 并给 `maxCalls` 至少留两次。无工具可用时直接按约束作答。用 `stop_reason` 检查收尾原因，例如何时用完预算（`budget`）或连续没有进展（`no_progress`）。
+
+支持 EBNF 的服务可用 `mode="ebnf", ebnf=grammar`，或在该模式下用 `settings={"extra_body": {"ebnf": grammar}}`。运行库将文法放在请求顶层，输出仍需是能解码为协议类型的 JSON。一次只能启用一种约束，同时指定 EBNF 和 JSON Schema 会报错。切换前应在目标服务验证文法生效、必查工具、直接答复和截断行为。
 
 ## 5. 常见接入问题
 

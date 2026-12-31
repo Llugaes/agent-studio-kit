@@ -4,7 +4,7 @@ import inspect
 import time
 from uuid import uuid4
 from agent_runtime.registry import bind
-from agent_runtime import checkpoints
+from agent_runtime import checkpoints, tracing
 from agent_runtime import automation
 from agent_runtime import history_budget as budget
 from agent_runtime import policy
@@ -24,7 +24,9 @@ def _key(value):
 def _public(run):
     result = dict(status=run['status'], request=run['request'],
                   usage=cache_stats([m['usage'] for m in run['models'].values()]))
-    if run.get('error'):result['error']=run['error']
+    for field in ("turn_id", "error", "error_category", "stop_reason"):
+        if run.get(field):
+            result[field] = run[field]
     if 'runtime' in run:result['runtime']=run['runtime']
     if run.get('waiting'):
         item = run['tools'][run['waiting']]
@@ -222,9 +224,19 @@ class BusinessSessions:
             else:
                 if text is None:raise Conflict('没有可恢复的请求。')
                 history,note=self._history(state,reference)
-                run=dict(request=request,text=text,revision=self.revision,history=history,
-                         note='\n\n'.join(filter(None,[note,context])),tools={},models={})
+                if isinstance(note, list):
+                    if context:
+                        note = [*note, dict(role="user", content=context)]
+                else:
+                    note = "\n\n".join(filter(None, [note, context]))
+                run: dict = dict(request=request,text=text,revision=self.revision,history=history,
+                         note=note,turn_id=uuid4().hex,tools={},models={})
+                if (self.segments and self.history_options and self.history_options.layout == "packed" and note
+                        and "history" not in d.options.steps):
+                    run["packed_history"] = True
             run.pop('error',None)
+            run.pop('error_category', None)
+            run.pop('stop_reason', None)
             run.update(owner=token,until=time.time()+self.lease,status='running')
             state['active']=run
             return (run,None),None
@@ -266,6 +278,9 @@ class BusinessSessions:
             if "runtime" in result:
                 run["runtime"] = result["runtime"]
                 run["elapsedActive"] = spent + time.monotonic() - began
+            for field in ("error_category", "stop_reason"):
+                if result.get(field):
+                    run[field] = result[field]
             if journal.paused or result['error']:
                 run.update(until=0,owner=None)
                 if not journal.paused:run.update(status='interrupted',error=result['error'])
@@ -274,7 +289,7 @@ class BusinessSessions:
             state.pop('active')
             public={k:result[k] for k in ('answer','status','usage','revision')}
             public.update(request=request)
-            for key in ('reply','projectRevision','runtime'):
+            for key in ('reply','projectRevision','runtime','turn_id','stop_reason'):
                 if key in result:public[key]=result[key]
             if result['status']=='allow':
                 seq=state.get('seq',0)+1
@@ -285,8 +300,10 @@ class BusinessSessions:
                     state.pop("uncovered", None)
                 if self.segments:
                     timeline = state.setdefault("timeline", [])
+                    skill_ops = {a.op for a in d.abilities if a.kind == "skill"}
                     facts = [dict(tool=item["op"], args=item["args"], then=item["value"])
-                             for item in run["tools"].values() if item["state"] == "done"]
+                             for item in run["tools"].values()
+                             if item["state"] == "done" and item["op"] not in skill_ops]
                     timeline.append(dict(seq=seq, user=run["text"], answer=result["answer"], past_only=facts))
                     self._plan_next(state)
                 elif d.memoryTurns:
@@ -298,6 +315,8 @@ class BusinessSessions:
                                 state.setdefault("uncovered", []).append(_pair(old))
                     del recent[:-d.memoryTurns]
                     self._plan_next(state)
+            if state.get("job"):
+                state["job"].setdefault("turn_id", run.get("turn_id"))
             return public,dict(text=run['text'],result=public,messages=result['messages'],audit=run['tools'],
                                wire=result['wire'],reply=result.get('reply'))
         return await self._edit(session,request,guarded(complete))
@@ -401,9 +420,15 @@ class BusinessSessions:
             return job,None
         job=await self.store.edit(key,None,claim)
         if not job:return False
+        with tracing.turn(self.runtime._state.trace_sink if self.runtime._state else None, job.get("turn_id")):
+            with tracing.step("compression", job_id=job["id"]) as trace:
+                return await self._summarize_job(key, owner, job, trace)
+
+    async def _summarize_job(self, key, owner, job, trace):
         calls=[]
         segment = job.get("kind") == "segment"
         error = None
+        note = None
         try:
             async with asyncio.timeout(self.summary.timeout_s if self.summary else None):
                 if segment:
@@ -440,7 +465,11 @@ class BusinessSessions:
                 self._plan_next(state)
                 return True,None
             return False,None
-        return await self.store.edit(key,None,install)
+        applied = await self.store.edit(key,None,install)
+        usage = cache_stats(calls)
+        trace.meta.update(applied=applied, error=error, input=usage["input"], output=usage["output"])
+        trace.capture(summary=note if not error else None)
+        return applied
 
     async def worker(self,interval=1):
         if self.mode == "off":

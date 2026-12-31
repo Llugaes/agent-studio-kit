@@ -13,7 +13,7 @@ from contextvars import Context
 from typing import NamedTuple
 from uuid import uuid4
 
-from agent_runtime import history
+from agent_runtime import history, tracing
 from agent_runtime.checkpoints import digest
 
 
@@ -37,6 +37,7 @@ class SegmentQueue:
         claim: Callable[[str, str, str, float], list[dict] | None],
         save: Callable[[str, str, str, dict | None, list[dict], float], bool | int],
         measure: Callable[[dict | None, float], dict],
+        trace_sink=None,
     ):
         if policy.mode != "segmented":
             raise ValueError("Expected segmented_history")
@@ -44,11 +45,12 @@ class SegmentQueue:
         self.claim = claim
         self.save = save
         self.measure = measure
+        self.trace_sink = trace_sink
         self.pending = {}
 
     def prepare_history(
         self, owner, rows, cached, *, generate, model=None, cache_key=digest,
-        include=None, receipt=None,
+        include=None, receipt=None, turn_id=None,
     ) -> dict[int, str]:
         """Return validated summaries by sequence without rendering or waiting.
 
@@ -75,7 +77,8 @@ class SegmentQueue:
                 # Do not retain a request's context, tool receipts or other row metadata.
                 pairs = [{k: row[k] for k in ("seq", "user", "answer")} for row in part]
                 self.pending[owner] = asyncio.create_task(
-                    self._run(owner, key, pairs, generate, model or self.policy.compress.model, receipt),
+                    self._run(owner, key, pairs, generate, model or self.policy.compress.model, receipt,
+                              turn_id or tracing.identifiers().get("turn_id")),
                     context=Context(),
                 )
         return ready
@@ -98,9 +101,12 @@ class SegmentQueue:
             else:
                 yield key, rows
 
-    async def _run(self, owner, key, rows, generate, model, receipt):
+    async def _run(self, owner, key, rows, generate, model, receipt, turn_id):
         try:
-            cost = await self.compress(owner, key, rows, generate, model)
+            with tracing.turn(self.trace_sink, turn_id):
+                with tracing.step("compression", first=rows[0]["seq"], last=rows[-1]["seq"]) as trace:
+                    cost = await self.compress(owner, key, rows, generate, model, trace=trace)
+                    trace.meta.update(applied=bool(cost and cost["accepted"]))
             if receipt is not None:
                 if cost is None:
                     receipt.update(status="claimed_elsewhere")
@@ -117,7 +123,7 @@ class SegmentQueue:
         # A cancelled waiter must not discard usage from a live provider call.
         await asyncio.gather(*(asyncio.shield(task) for task in self.pending.values()))
 
-    async def compress(self, owner, key, rows, generate, model):
+    async def compress(self, owner, key, rows, generate, model, *, trace=None):
         lease = uuid4().hex
         now = time.time()
         attempts = await asyncio.to_thread(self.claim, owner, key, lease, now)
@@ -128,8 +134,13 @@ class SegmentQueue:
 
         async def candidate(material):
             nonlocal usage, truncated
+            if trace:
+                trace.capture(material=material)
             response = await generate(material)
             usage = response.get("usage")
+            if trace:
+                trace.meta.update(provider_response_id=response.get("id"))
+                trace.capture(usage=usage)
             choice = response["choices"][0]
             truncated = choice["finish_reason"] == "length"
             if choice["finish_reason"] != "stop":
@@ -144,6 +155,8 @@ class SegmentQueue:
         started = time.monotonic()
         try:
             summaries = await history.compress(rows, candidate)
+            if trace:
+                trace.capture(summary=summaries)
         except Exception:
             summaries = None
             logging.getLogger(__name__).warning("Invalid history summary, keeping original answers")

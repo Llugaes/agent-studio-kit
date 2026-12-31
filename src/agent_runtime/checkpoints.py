@@ -19,7 +19,7 @@ class Journal:
         self.lock = asyncio.Lock()
         self.paused = False
 
-    async def decision(self, number, obj, calls, send, projections=None, limit=None):
+    async def decision(self, number, obj, calls, send, projections=None, limit=None, window=None):
         from .execution import current
         execution = current.get()
         signature = digest(obj)
@@ -32,8 +32,8 @@ class Journal:
             calls.append(prior['usage'])
             if prior['budget']['pruned']:
                 from agent_runtime.transport_policy import fit
-                fit(obj,limit,projections=projections)
-                if prior['budget']['retried']:fit(obj,limit,retry=True,projections=projections)
+                fit(obj,limit,projections=projections,window=window)
+                if prior['budget']['retried']:fit(obj,limit,retry=True,projections=projections,window=window)
                 if prior.get("sent") and prior["sent"] != digest(obj):
                     raise Problem("恢复时模型输入已变化，停止重放。")
             return prior['response'], prior['budget']

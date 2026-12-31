@@ -8,6 +8,7 @@ from agent_runtime.providers import CUSTOM, Problem
 
 from agent_runtime.inline_evidence import register_facts as register_facts
 from .registry import bind, notify
+from . import checkpoints, tracing
 from .resources import active_data
 
 def register_tool(op,name,description,fn,*,parallel_safe=False,access=None):
@@ -85,11 +86,13 @@ class AgentRuntime:
         """Effective settings for this immutable runtime. Never include provider secrets."""
         d = self.definition
         config = d.options
-        report = dict(maxCalls=d.maxCalls, maxTools=d.maxTools, parallelism=d.parallelism,
+        report: dict = dict(maxCalls=d.maxCalls, maxTools=d.maxTools, parallelism=d.parallelism,
                       memoryTurns=d.memoryTurns, model=d.model, revision=self.revision,
                       policies={k: v.model_dump() for k, v in d.policies.items()},
                       sources=dict(self._sources), options=config.model_dump() if config else None)
         if config:
+            report["options"]["tools"].update(skill_calls=config.tools.skill_calls, skill_mode=config.tools.skill_mode)
+            report["options"]["context"]["history"]["layout"] = config.context.history.layout
             report["history_mode"] = config.context.history.mode
             report["worker_required"] = bool(d.memoryTurns and report["history_mode"] in ("auto", "segmented"))
             if report["history_mode"] == "auto" and getattr(d.policies.get("compression"), "id", None) == "manual":
@@ -102,14 +105,17 @@ class AgentRuntime:
             report["rules"] = list(config.tools.rules)
             report["tools"] = {}
             with bind(self._state):
-                safe = {item.op for item in d.abilities if a.can_parallel(item)}
+                safe = {item.op for item in d.abilities if a.can_parallel(item) and item.kind != "skill"}
             for ability in d.abilities:
                 name = ability.op
                 item = config.tools.by_name.get(name)
                 timeout = item.timeout_s if item and item.timeout_s else config.tools.timeout_s
                 maximum = item.max_calls if item and item.max_calls is not None else d.maxTools
-                if config.tools.business_calls is not None:
-                    maximum = min(maximum, config.tools.business_calls)
+                quota = config.tools.skill_calls if ability.kind == "skill" else config.tools.business_calls
+                if quota is not None:
+                    maximum = min(maximum, quota)
+                if ability.pinned:
+                    maximum = 0
                 if "tools" in d.policies and d.policies["tools"].id == "repeat":
                     maximum = min(maximum, d.policies["tools"].params.get("limit", 2))
                 parallelism = item.parallelism if item and item.parallelism else d.parallelism
@@ -130,13 +136,19 @@ class AgentRuntime:
             return BusinessSessions(self,store,namespace=namespace,access=access,input_limit=input_limit,scope=scope)
 
     async def ask(self,text,*,history=None,emit=None,case='A',context_note=''):
-        with bind(self._state):
+        journal = checkpoints.active.get()
+        turn_id = journal.run.get("turn_id") if journal else None
+        sink = self._state.trace_sink if self._state else None
+        with bind(self._state), tracing.turn(sink, turn_id) as turn_id:
             case_token = active_data.set(case)
             notify("on_turn_start", revision=self.revision)
             status = "error"
+            stop_reason = None
             try:
                 run = await self._ask(text,history=history,emit=emit,case=case,context_note=context_note)
+                run["turn_id"] = turn_id
                 status = run["status"]
+                stop_reason = run.get("stop_reason")
                 if self._state is not None:
                     run["projectRevision"] = self._state.revision
                 if status == "allow":
@@ -153,7 +165,11 @@ class AgentRuntime:
                 raise
             finally:
                 active_data.reset(case_token)
-                notify("on_turn_end", status=status)
+                reason = stop_reason or status
+                notify("on_turn_end", status=status, stop_reason=reason)
+                if sink:
+                    with tracing.step("finish", status=status, stop_reason=reason):
+                        pass
 
     async def _ask(self,text,*,history,emit,case,context_note):
         definition=self.definition.model_copy(deep=True)
@@ -163,6 +179,7 @@ class AgentRuntime:
         tracer=trace.get_tracer('studio.agent')
         # Only metadata. Do not attach model text, individual arguments, identities or tool results.
         with tracer.start_as_current_span('agent.turn',record_exception=False,set_status_on_exception=False) as span:
+            span.set_attribute('studio.turn_id', tracing.identifiers()['turn_id'])
             span.set_attribute('studio.revision',self.revision)
             span.set_attribute('studio.model',definition.model)
             def event(item):

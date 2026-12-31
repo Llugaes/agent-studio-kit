@@ -74,6 +74,8 @@ class Progress:
         else:
             for field in ('tools','tool_choice','parallel_tool_calls'):body.pop(field,None)
         reason = '已到本轮预算边界' if limited else '连续调用未产生新信息' if self.stalled>=2 else '满足业务收尾条件'
+        if run:
+            run.record("stop", number=n, reason="budget" if limited else "no_progress" if self.stalled >= 2 else "host")
         step(kind='policy',slot='tools',name='保留答复机会',text=reason,status='finish')
         last=body['messages'][-1]
         if not run and last['role']=='tool' and isinstance(last.get('content'),str):
@@ -93,10 +95,15 @@ class Progress:
             return out
         if op not in _STABLE and not stable_tools.get(op):
             return await execute()
+        def result_key(out):
+            progress_key = stable_tools.get(op)
+            value = progress_key(copy.deepcopy(out)) if callable(progress_key) else out
+            return digest([op, value])
+
         if not self.settings.reuse:
             out = await execute()
             if self.d.options and "finish_on_no_progress" in self.d.options.tools.rules:
-                result = digest([op, out])
+                result = result_key(out)
                 self.stalled = self.stalled + 1 if result in self.outputs else 0
                 self.outputs.add(result)
             return out
@@ -112,7 +119,7 @@ class Progress:
         signal=self.pending[key]
         try:
             out=await execute()
-            result=digest([op,out])
+            result=result_key(out)
             self.done[key]=span['round']
             if result in self.outputs:
                 span['progress']='unchanged'

@@ -5,7 +5,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+from .tracing import TraceSink
 
 _active = ContextVar("kit_project", default=None)
 
@@ -55,6 +56,9 @@ class OutputContract:
     validate: Callable = lambda output, events: output
     encode: Callable = lambda text, history: text
     settings: dict = field(default_factory=lambda: {"max_tokens": 2200})
+    mode: Literal["tool", "native", "ebnf"] = "tool"
+    ebnf: str | None = None
+    constraint_phase: Literal["always", "final"] = "always"
 
 
 @dataclass
@@ -62,6 +66,7 @@ class _State:
     revision: str
     observe: Callable | None
     authorize: Callable | None
+    trace_sink: TraceSink | None = None
     tables: dict = field(default_factory=dict)
 
     def snapshot(self):
@@ -70,6 +75,7 @@ class _State:
             self.revision,
             self.observe,
             self.authorize,
+            self.trace_sink,
             {key: table.copy() for key, table in self.tables.items()},
         )
 
@@ -87,7 +93,8 @@ def notify(event, **attrs):
     state = _active.get()
     if state and state.observe:
         try:
-            state.observe(event, **attrs)
+            from .tracing import identifiers
+            state.observe(event, **{**identifiers(), **attrs})
         except Exception:  # noqa: BLE001 - diagnostic observers cannot change execution
             # Diagnostic failures must never cause a write to be repeated.
             import logging
@@ -95,23 +102,27 @@ def notify(event, **attrs):
             logging.getLogger(__name__).warning("Observer failed at %s", event)
 
 
-def check_access(op):
+def permitted(op):
     state = _active.get()
-    if state and state.authorize and state.authorize(op) is not True:
-        from .providers import Problem
+    return not state or not state.authorize or state.authorize(op) is True
 
-        raise Problem("Host denied tool access")
+
+def check_access(op):
+    if not permitted(op):
+        from .providers import AccessDenied
+
+        raise AccessDenied("Host denied tool access")
 
 
 class Project:
     """Build one published project revision. New definitions use a new runtime snapshot."""
 
-    def __init__(self, revision, *, observe=None, authorize=None, defaults=None, limits=None):
+    def __init__(self, revision, *, observe=None, authorize=None, defaults=None, limits=None, trace_sink=None):
         if not isinstance(revision, str) or not revision.strip():
             raise ValueError("Expected a nonempty host revision")
         from .options import RuntimeLimits, RuntimeOptions
 
-        self._state = _State(revision, observe, authorize)
+        self._state = _State(revision, observe, authorize, trace_sink)
         self.defaults = RuntimeOptions.model_validate(defaults) if defaults is not None else None
         self.limits = RuntimeLimits.model_validate(limits) if limits is not None else None
 
@@ -152,18 +163,20 @@ class Project:
             contracts[key] = deepcopy(contract)
             contract_settings[key] = deepcopy(contract.settings)
 
-    def register_tool(self, op, name, description, fn, *, access, parallel_safe=False, stable=False):
+    def register_tool(self, op, name, description, fn, *, access, parallel_safe=False, stable=False, progress_key=None):
         from .kit_runtime import register_tool
 
         with bind(self._state):
             if access is None:
                 raise ValueError("Explicit access required")
+            if progress_key is not None and (not stable or not callable(progress_key)):
+                raise ValueError("A progress key requires a stable read and a callable")
             if stable and access != "read":
                 raise ValueError("Only read tools can be stable")
             result = register_tool(op, name, description, fn, access=access, parallel_safe=parallel_safe)
             if stable:
                 from .options import stable_tools
-                stable_tools[op] = True
+                stable_tools[op] = progress_key if progress_key is not None else True
             return result
 
     def register_model(self, *args, **kwargs):
@@ -185,7 +198,7 @@ class Project:
             return await register_stdio(*args, **kwargs)
 
     def register_mcp_tool(
-        self, op, *, server, name, description, schema, invoke, access, parallel_safe=False, stable=False
+        self, op, *, server, name, description, schema, invoke, access, parallel_safe=False, stable=False, progress_key=None
     ):
         """Bind a discovered tool with host-owned transport and authorization."""
         from jsonschema import Draft202012Validator
@@ -198,6 +211,8 @@ class Project:
         Draft202012Validator.check_schema(schema)
         if not server or not name or not callable(invoke) or access not in ("read", "allow", "approve"):
             raise ValueError("Invalid MCP binding")
+        if progress_key is not None and (not stable or not callable(progress_key)):
+            raise ValueError("A progress key requires a stable read and a callable")
         if (parallel_safe or stable) and access != "read":
             raise ValueError("Only reads may run concurrently or be reusable")
         with bind(self._state):
@@ -212,7 +227,7 @@ class Project:
                 raise ValueError("Duplicate or reserved tool")
             if stable:
                 from .options import stable_tools
-                stable_tools[op] = True
+                stable_tools[op] = progress_key if progress_key is not None else True
             endpoint = "host_" + op
             resources.servers[endpoint] = {"name": server, "invoke": invoke}
             resources.tools[op] = {

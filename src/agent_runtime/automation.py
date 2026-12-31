@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime,timezone
 from typing import Literal
 from pydantic import Field
-from pydantic_ai import Agent,Tool,UsageLimits,ToolOutput,ModelRetry
+from pydantic_ai import Agent,Tool,UsageLimits,ModelRetry
 from pydantic_ai.messages import ModelRequest,UserPromptPart,ModelResponse,TextPart
 import re
 from agent_runtime import policy, business, receipt_view
@@ -12,13 +12,17 @@ from agent_runtime.autonomy import RuntimeView
 from agent_runtime.tool_evidence import present as present_tool_text
 from pydantic import TypeAdapter
 from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from openai import AsyncOpenAI
 import httpx2
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError as SchemaError
 from agent_runtime.providers import ROOT, Problem, models, completion, cache_stats, CUSTOM
-from .registry import CatalogMap, notify, check_access
+from .registry import CatalogMap, notify, check_access, permitted
+from . import structured, tracing
+from .providers import AccessDenied
 from agent_runtime.graph import ID, Strict, Graph, Ask, issues, clean
 from agent_runtime.resources import tools, servers, skills, session, active_data, mcp_result
 from agent_runtime.runtime import execute
@@ -56,7 +60,7 @@ contract_settings=CatalogMap("contract_settings")
 parallel_safe = CatalogMap('parallel')
 host_access=CatalogMap('access')
 from contextvars import ContextVar
-tool_span=ContextVar('tool_span',default=None)
+tool_span: ContextVar[dict | None] = ContextVar('tool_span',default=None)
 def mark_service(start_ms,end_ms,source):
     span=tool_span.get()
     if span is not None:
@@ -120,6 +124,10 @@ def check(d):
     if d.options:
         cfg = d.options
         names = {item.op for item in d.abilities}
+        if cfg.tools.skill_mode == "catalog" and "load_skill" in names:
+            raise Problem("Skill 目录模式保留 load_skill 名称。")
+        if cfg.context.history.layout == "messages" and cfg.context.history.mode != "segmented":
+            raise Problem("按消息追加历史需要 segmented_history。")
         unknown = set(cfg.tools.by_name) - names - execution.HELPERS
         if cfg.context.receipts:
             unknown.update(set(cfg.context.receipts.keep_by_tool) - names)
@@ -252,22 +260,45 @@ class Meter(httpx2.AsyncBaseTransport):
     def __init__(self,d,calls,wire,step,emit,view,system):
         self.view,self.instructions=view,system
         self.d,self.calls,self.wire,self.step,self.emit=d,calls,wire,step,emit
+        self.finalizing = False
+        self.stop_reason = None
+
     async def handle_async_request(self,request):
-        obj=json.loads(await request.aread())
+        raw = await request.aread()
+        response = await self.decision(json.loads(raw))
+        if response is None:
+            # An unconstrained draft is only a stop signal. Never return or replay it as the answer.
+            self.finalizing = True
+            self.stop_reason = "no_tool_selected"
+            response = await self.decision(json.loads(raw))
+        self.view.projections.clear()
+        return httpx2.Response(200, json=response, request=request)
+
+    async def decision(self, obj):
         msgs=obj['messages']
         self.view.project(msgs)
         if self.d.quoteToolText:
-            obj['messages']=msgs=present_tool_text(msgs,True)
+            sources = transport_policy.tool_sources(msgs, self.view.skill_names)
+            quoted = present_tool_text(msgs, True)
+            for i, (_, skill) in sources.items():
+                if skill:
+                    quoted[i] = msgs[i]
+            obj['messages'] = msgs = quoted
         systems=[m['content'] for m in msgs if m['role'] in ('system','developer')]
         system=systems[0] if systems else ''
         for note in systems[1:]:
+            # The pinned SDK adds this exact notice before a native validation retry.
+            if note == lookalike_note_announcement(system_role=True):
+                continue
             match=re.fullmatch(r'The following tool\(s\) are now available: (`[a-zA-Z0-9_:-]+`(?:, `[a-zA-Z0-9_:-]+`)*)',note)
             if not match or not {s.strip('`') for s in match[1].split(', ')}<=self.view.allowed() & (self.view.loaded|{'read_fields'}):
                 raise Problem('工具增量声明与本轮目录不符。')
         schema=obj.get("tools",[])
         names=[t['function']['name'] for t in schema]
         expected=list(self.view.allowed())
-        if self.d.contract:expected.append("final_result")
+        structured.prepare_wire(obj, self.view.output_mode)
+        if self.d.contract and self.view.output_mode == "tool":
+            expected.append("final_result")
         if system!=self.instructions or sorted(names)!=sorted(expected):
             raise Problem("实际出站的指令或能力与当前授权清单不符，已停止。")
         if names:obj["parallel_tool_calls"]=self.d.parallelism>1
@@ -276,10 +307,23 @@ class Meter(httpx2.AsyncBaseTransport):
         if len(self.calls)>=36:raise Problem("达到总调用上限。")
         n=len(self.wire['rounds'])+1
         closing=bool(getattr(self.view,'progress',None) and self.view.progress.project(obj,n,self.step))
+        choosing = False
+        if self.view.constraint_phase == "final":
+            run = execution.current.get()
+            last = max(n, run.attempts + 1 if run else n) >= self.d.maxCalls
+            if self.finalizing or closing or last or not obj.get("tools"):
+                self.stop_reason = self.stop_reason or ("budget" if last else "tools_exhausted")
+                closing = self.finalizing = True
+                for key in ("tools", "tool_choice", "parallel_tool_calls"):
+                    obj.pop(key, None)
+            else:
+                choosing = True
+                obj.pop("response_format", None)
+                obj.pop("ebnf", None)
         if closing:
             schema=obj.get('tools',[])
             names=[t['function']['name'] for t in schema]
-        entry=dict(systemHash=fingerprint(system),toolHash=fingerprint(schema),requestHash=fingerprint([msgs,schema]),roles=[m['role'] for m in msgs])
+        entry: dict = dict(systemHash=fingerprint(system),toolHash=fingerprint(schema),requestHash=fingerprint([msgs,schema]),roles=[m['role'] for m in msgs])
         entry.update(parallelToolCalls=obj.get('parallel_tool_calls',False),announcements=systems[1:],visibleTools=names,mcp=sorted(self.view.loaded),working=self.view.snapshot() if self.view.managed else None)
         # Per-message structure only. Never persist a second copy of user/tool content.
         entry['messageKeys']=[fingerprint(m) for m in msgs]
@@ -294,27 +338,36 @@ class Meter(httpx2.AsyncBaseTransport):
             if type(requested) is not int or requested <= 0:
                 raise Problem("输入预算必须为正整数。")
             limit = min(requested, limit) if limit else requested
+        if n == 1:
+            self.window = transport_policy.Window.from_history(msgs, self.view)
+        entry["output_mode"] = "choose" if choosing else self.view.output_mode
+        if journal and str(n) in journal.run["models"]:
+            entry["replayed"] = True
+        window = self.window.copy()
         def send():
             return transport_policy.model_step(obj,lambda:completion(self.d.model,obj,self.calls,"模型 "+str(n)),
-                                               limit, self.view.projections)
-        resp,budget=await journal.decision(n,obj,self.calls,send,self.view.projections,limit) if journal else await send()
-        # A provider may reuse a call ID in a later decision.
-        self.view.projections.clear()
+                                               limit, self.view.projections, window)
+        resp,budget=await journal.decision(n,obj,self.calls,send,self.view.projections,limit,window) if journal else await send()
         entry['inputBudget']=budget
         if run:
             run.record('input', number=n, limit=limit, **budget)
         if budget['pruned']:
-            entry.update(requestHash=fingerprint([msgs,schema]),messageKeys=[fingerprint(m) for m in msgs])
+            entry.update(requestHash=fingerprint([msgs,schema]),messageKeys=[fingerprint(m) for m in msgs],
+                         roles=[m["role"] for m in msgs])
             if n==1:self.wire.update(entry)
         batch=resp["choices"][0]["message"].get('tool_calls') or []
         chosen=[t["function"]["name"] for t in batch]
-        if closing and set(chosen)-set(names):
-            raise Problem('模型在保留的答复轮中请求了不可用的工具。')
+        if set(chosen) - set(names):
+            raise AccessDenied("模型请求了本次未授权或不可用的工具。")
         ids=[t.get('id') for t in batch]
         self.step(kind="model",name="模型选择",chosen=chosen,callIds=ids,number=n,usage=self.calls[-1],visibleTools=names)
         if len(batch)>1 and (not all(ids) or len(ids)!=len(set(ids))):
             raise Problem("同一轮的工具请求缺少唯一调用 ID。")
-        return httpx2.Response(200,json=resp,request=request)
+        if self.stop_reason:
+            self.view.stop_reason = self.stop_reason
+        if choosing and not batch:
+            return None
+        return resp
 
 async def query(op,args):
     info=tools[op]
@@ -379,6 +432,16 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
     run = execution.current.get()
     seen={}
     history_views={}
+    journal = checkpoints.active.get()
+    skill_ops = {a.op for a in d.abilities if a.kind == "skill"}
+    def can_read_skill(name):
+        return (not journal or journal.modes[name] != "deny") and permitted(name)
+    for item in d.abilities:
+        if item.pinned and (not can_read_skill(item.op) or journal and journal.modes[item.op] != "read"):
+            raise AccessDenied("未授权的常驻 Skill。")
+    skill_catalog = run and run.options.tools.skill_mode == "catalog"
+    loaded_skills = set()
+    corrected = False
     def before(op):
         if sum(seen.values())>=d.maxTools:raise Problem('已用完本轮能力调用预算。')
         ok=policy.invoke(d,'tools',op,seen.get(op,0))
@@ -401,7 +464,7 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
     except Exception:raise Problem('历史消息无效，请用独立问题重试。')
     step(kind="input",name="用户",text=turn.text)
     view=RuntimeView(d,history,step,before)
-    view.exhausted=set()
+    view.exhausted = {name for name in skill_ops & view.direct if not can_read_skill(name)}
     view.projections={}
     options=d.policies.get('tools')
     view.progress=read_progress.Progress(d,seen,policy.resolve(d.policies,'tools')[1]) if options and options.id=='progress' else None
@@ -425,24 +488,49 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             description='用本轮工具返回的 receipt 编号（如 T1）展开完整数据。需要摘要没有的字段或细节时使用，无需重新调用原始工具。'))
     if run:
         available = view.direct | set(view.pool) | {tool.name for tool in view.helpers}
-        available = {name for name in available if run.allowed(name, seen)}
+        available = {name for name in available - (view.exhausted & skill_ops) if run.allowed(name, seen)}
         selected = set(apply_step(d.options, "tools", sorted(available), lambda names: names))
         if not selected.issubset(available):
             raise Problem("工具选择超出已授权范围。")
         view.eligible = lambda name: name in selected and run.allowed(name, seen)
     if view.managed:
         prior=ModelMessagesTypeAdapter.validate_python([msg for batch in view.initial_history for msg in batch])
-    if context_note:
-        prior.insert(0,ModelRequest(parts=[UserPromptPart(content=context_note)]))
+    prefix = []
+    if isinstance(context_note, list):
+        if history:
+            raise Problem("分段消息和原始历史只能提供一份。")
+        for entry in context_note:
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict) or not isinstance(content, str):
+                raise Problem("历史消息无效。")
+            if entry.get("role") == "user":
+                prefix.append(ModelRequest(parts=[UserPromptPart(content=content)]))
+            elif entry.get("role") == "assistant" and prefix and isinstance(prefix[-1], ModelRequest):
+                prefix.append(ModelResponse(parts=[TextPart(content=content)]))
+            else:
+                raise Problem("历史消息角色无效。")
+    elif context_note:
+        prefix.append(ModelRequest(parts=[UserPromptPart(content=context_note)]))
+    prior = prefix + prior
+    view.packed = bool(journal and journal.run.get("packed_history"))
+    view.prefix = prefix
+    view.skill_names = skill_ops | ({"load_skill"} if skill_catalog else set())
     slots=asyncio.Semaphore(d.parallelism)
-    def bind(a):
-        safe=can_parallel(a)
+    def implementation(a):
+        safe=can_parallel(a) and a.kind != "skill"
         shape=parameters(a)
         if view.progress and view.progress.settings.catalog:
             shape=read_progress.schema(a.op,shape)
         journal=checkpoints.active.get()
         if journal and journal.modes[a.op]!='read':safe=False
+        validator = Draft202012Validator(shape)
         async def invoke(ctx,/,**args):
+            with tracing.step("tool", op=a.op, round=len(wire["rounds"])) as trace:
+                trace.capture(arguments=args, call_id=ctx.tool_call_id)
+                return await invoke_traced(ctx, args, trace)
+
+        async def invoke_traced(ctx, args, trace):
+            nonlocal corrected
             # Reserve repeat and turn budgets before any task can suspend.
             before(a.op)
             queued=time.monotonic()
@@ -450,15 +538,39 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             per_tool = run.semaphores.get(a.op) if run else None
             async with per_tool or nullcontext(), slots:
                 started=time.monotonic()
-                span=dict(round=decision,callId=ctx.tool_call_id,parallelSafe=safe,
+                span: dict = dict(round=decision,callId=ctx.tool_call_id,parallelSafe=safe,
                           startMs=round((started-start)*1000,3),queueMs=round((started-queued)*1000,3))
-                notify("before_tool_call", op=a.op)
+                notify("before_tool_call", op=a.op, round=decision, call_id=ctx.tool_call_id)
                 token=tool_span.set(span)
                 children=[];nested=[]
                 failure=None
                 try:
-                    journal=checkpoints.active.get()
                     check_access(a.op)
+                    if journal and journal.modes[a.op] == "deny":
+                        raise AccessDenied("宿主禁止此工具。")
+                    if not journal and (host_access.get(a.op, "read") != "read"
+                                        or a.kind == "mcp" and tools[a.op].get("access", "read") != "read"):
+                        raise AccessDenied("该操作只允许通过业务会话执行。")
+                    if a.kind == "mcp":
+                        view.check_target(a.op)
+                    if a.kind in ("local", "mcp", "skill"):
+                        try:
+                            validator.validate(args)
+                        except SchemaError as exc:
+                            path = ".".join(map(str, exc.absolute_path)) or "$"
+                            hint = f"未执行。参数 {path} 不符合 {exc.validator} 约束。"
+                            if exc.validator == "enum":
+                                hint += "允许值 " + json.dumps(exc.validator_value, ensure_ascii=False)[:320]
+                            elif exc.validator == "required" and isinstance(exc.validator_value, list):
+                                missing = [k for k in exc.validator_value if k not in exc.instance]
+                                hint += "缺少字段 " + ", ".join(missing)[:320]
+                            trace.meta["category"] = span["category"] = "retryable_input_error"
+                            step(kind="tool_error", name=a.name, op=a.op, category="retryable_input_error",
+                                 field=path, constraint=exc.validator, round=decision)
+                            if corrected:
+                                raise Problem("工具参数修正后仍不合规。") from None
+                            corrected = True
+                            raise ModelRetry(hint) from None
                     async def execute_once():
                         async def call():
                             return await execute_bound(args,children,nested)
@@ -467,21 +579,53 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                         if journal:
                             return await journal.tool(decision,ctx.tool_call_id,a.op,args,
                                          execute_once,children,nested)
-                        if host_access.get(a.op,'read')!='read':
-                            raise Problem('该操作只允许通过业务会话执行。')
                         return await execute_once()
-                    if view.progress and (not journal or journal.modes[a.op]=='read'):
+                    if journal:
+                        saved = journal.run["tools"].get(f"{decision}/{ctx.tool_call_id}")
+                        trace.meta["replayed"] = bool(saved and saved["state"] == "done")
+                    if a.kind == "skill":
+                        trace.meta["skill_version"] = a.skillVersion
+                        key = (a.op, a.skillVersion)
+                        if key in loaded_skills:
+                            span["progress"] = "duplicate"
+                            out = "本轮已加载该版本，继续使用先前的规则。"
+                        else:
+                            out = await dispatch()
+                            loaded_skills.add(key)
+                        span["skillVersion"] = a.skillVersion
+                    elif view.progress and (not journal or journal.modes[a.op]=='read'):
                         out=await view.progress.read(a.op,args,shape,span,dispatch)
-                    else:out=await dispatch()
+                    else:
+                        out=await dispatch()
+                    trace.capture(result=out)
                 except BaseException as exc:
                     failure=type(exc).__name__
-                    if journal or not safe or d.parallelism==1 or not isinstance(exc,(TimeoutError,Problem,ConnectionError)):raise
+                    if isinstance(exc, AccessDenied):
+                        category = "access_denied"
+                    elif journal and journal.paused:
+                        category = journal.run["status"]
+                    elif isinstance(exc, ModelRetry):
+                        category = "retryable_input_error"
+                    else:
+                        category = "upstream_failure"
+                    trace.meta.setdefault("category", category)
+                    if not isinstance(exc, (ModelRetry, asyncio.CancelledError)) and "category" not in span:
+                        step(kind="tool_error", name=a.name, op=a.op, category=trace.meta["category"], round=decision)
+                    if (journal or not safe or d.parallelism == 1 or isinstance(exc, AccessDenied)
+                            or not isinstance(exc, (TimeoutError, Problem, ConnectionError))):
+                        raise
                     out={'success':False,'error':'本次只读调用未完成，缺失信息不可作为事实。','reason':type(exc).__name__}
                 finally:
                     tool_span.reset(token)
-                    notify("after_tool_call", op=a.op, error=failure)
+                    trace.meta.update(error=failure, queue_ms=span["queueMs"],
+                                      ms=round((time.monotonic()-started)*1000, 3),
+                                      progress=span.get("progress"))
+                    notify("after_tool_call", **trace.meta)
                 span['endMs']=round((time.monotonic()-start)*1000,3)
                 event=dict(kind=a.kind,name=a.name,op=a.op,args=args,result=out,children=children,ms=round(span['endMs']-span['startMs']),usage=cache_stats(nested) if nested else None,**span)
+                if a.kind == "skill":
+                    step(**event)
+                    return out
                 visible=index.attach(event) if index else out
                 remembered=out
                 if visible is not out and 'receipt' in visible:
@@ -540,7 +684,6 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             elif a.kind=='local':
                 import inspect
                 fn = business.TOOLS[a.op][2]
-                Draft202012Validator(parameters(a)).validate(args)
                 if inspect.iscoroutinefunction(fn):
                     out = await fn(**args)
                 else:
@@ -551,26 +694,59 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                 finally:calls.extend(nested)
             else:
                 raise Problem("缺少工作流内容。")
-            if adapter and hasattr(adapter,'project_tool'):
+            if a.kind != "skill" and adapter and hasattr(adapter,'project_tool'):
                 out=adapter.project_tool(a.op,args,out)
             return out
+        return invoke, shape, safe
+
+    def bind(a):
+        invoke, shape, safe = implementation(a)
         return Tool.from_schema(invoke,name=a.op,description=tool_description(a),json_schema=shape,takes_ctx=True,sequential=not safe or d.parallelism==1)
     if 'context' in d.policies and not view.managed:step(**policy.hook(d,'context',f'使用 {len(history)} 轮历史，传入 {len(turn.history)} 轮。'))
     enabled=sorted((a for a in d.abilities if not a.pinned),key=lambda x:x.op)
-    bound = [bind(a) for a in enabled]
+    bound = [bind(a) for a in enabled if not (a.kind == "skill" and skill_catalog)]
+    if skill_catalog:
+        catalog = [a for a in enabled if a.kind == "skill" and a.op in view.allowed()]
+        view.direct -= skill_ops
+        if catalog:
+            loaders = {a.op: implementation(a)[0] for a in catalog}
+            async def load_skill(ctx, /, **args):
+                name = args.get("skill_id")
+                if (set(args) != {"skill_id"} or not isinstance(name, str)
+                        or name not in loaders or name in view.exhausted or not view.eligible(name)):
+                    raise AccessDenied("Skill 不在本轮可用目录。")
+                return await loaders[name](ctx)
+            entries = [dict(skill_id=a.op, name=a.name, version=a.skillVersion,
+                            description=a.description, avoid=a.avoid) for a in catalog]
+            view.helpers.append(Tool.from_schema(
+                load_skill, name="load_skill", takes_ctx=True, sequential=True,
+                description="加载本轮需要的规则。目录 " + json.dumps(entries, ensure_ascii=False),
+                json_schema=schema({"skill_id": {"type": "string", "enum": list(loaders)}}),
+            ))
+            eligible = view.eligible
+            def visible(name):
+                if name == "load_skill":
+                    return any(eligible(op) and op not in view.exhausted for op in loaders)
+                return eligible(name)
+            view.eligible = visible
     messages=[];error=None;answer="";status='allow';attempts=0
     adapter=contracts.get(d.contract)
     extra={}
+    defaults = contract_settings.get(d.contract, adapter.settings) if adapter else {"max_tokens": 2200}
+    view.output_mode, view.constraint_phase, settings = structured.settings_for(
+        adapter, defaults, CUSTOM.get(d.model, {}).get("settings", {})
+    )
     instructions='\n\n'.join([assembled(d),*view.extra]+([policy.inline.GUIDE] if index else []))
     async with httpx2.AsyncClient(transport=Meter(d,calls,wire,step,emit,view,instructions)) as client:
         sdk=AsyncOpenAI(api_key="local-relay",base_url="https://transport.invalid/v1",http_client=client,max_retries=0)
-        llm=OpenAIChatModel(models()[d.model],provider=OpenAIProvider(openai_client=sdk))
+        profile = ModelProfile(supports_json_schema_output=True) if view.output_mode != "tool" else None
+        llm=OpenAIChatModel(models()[d.model],provider=OpenAIProvider(openai_client=sdk),profile=profile)
         output_type=adapter.output_type if adapter else str
         field=getattr(adapter,'text_field',None) if index and verification.params.parts else None
         if field:
             output_type=policy.inline.segmented_type(adapter.output_type,field)
-        if adapter and (d.parallelism>1 or field):
-            output_type=ToolOutput(output_type,name='final_result',sequential=True)
+        if adapter:
+            output_type = structured.output_type_for(output_type, view.output_mode, d.parallelism > 1 or field)
         agent=Agent(llm,instructions=instructions,toolsets=[view.toolset(bound)],output_type=output_type,retries=1)
         if adapter:
             @agent.output_validator
@@ -583,8 +759,6 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
         try:
             next_input=adapter.encode(turn.text,history) if adapter else turn.text
             while True:
-                defaults = contract_settings.get(d.contract, adapter.settings) if adapter else {"max_tokens": 2200}
-                settings = {**defaults, **CUSTOM.get(d.model, {}).get("settings", {})}
                 if run:
                     if run.options.model.max_output_tokens is not None:
                         settings["max_tokens"] = run.options.model.max_output_tokens
@@ -663,6 +837,13 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                     raise Problem("业务回复校验未通过。")
             if adapter:extra["reply"]=adapter.render(result.output,answer)
             messages=json.loads(result.new_messages_json())
+            if skill_ops:
+                for message in messages:
+                    for part in message["parts"]:
+                        if part["part_kind"] == "tool-return" and (
+                            part["tool_name"] in skill_ops or skill_catalog and part["tool_name"] == "load_skill"
+                        ):
+                            part["content"] = "历史 Skill 已过期，按本轮授权重新加载。"
             if index or history_views:
                 # Only unwrap projections we actually created for this tool call.
                 # Business keys such as 'result', 'citations' or 'receipt' are opaque.
@@ -692,6 +873,17 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             root=exc
             while not isinstance(root,Problem) and root.__cause__ and root.__cause__ is not root:
                 root=root.__cause__
+            if isinstance(root, AccessDenied):
+                extra["error_category"] = "access_denied"
             error=str(root) if isinstance(root,Problem) else ("达到调用上限" if 'Limit' in type(exc).__name__ else '执行失败 · '+type(root).__name__)
             step(kind="error",text=error,name="运行结束")
+    if error and events[-2]["kind"] == "tool_error":
+        extra["error_category"] = events[-2]["category"]
+    if run:
+        extra["stop_reason"] = next((e["reason"] for e in reversed(run.events) if e["phase"] == "stop"),
+                                    getattr(view, "stop_reason", None))
+    elif getattr(view, "stop_reason", None):
+        extra["stop_reason"] = view.stop_reason
+    if error:
+        extra["stop_reason"] = extra.get("error_category", "error")
     return dict(**extra,status='error' if error else status,attempts=attempts,id=uuid.uuid4().hex[:12],revision=fingerprint(d.model_dump()),definition=d.model_dump(),text=turn.text,case=turn.case,answer=answer,events=events,wire=wire,usage=cache_stats(calls),history=len(history),messages=messages,at=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-start,2),error=error)

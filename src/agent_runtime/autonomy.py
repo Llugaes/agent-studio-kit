@@ -1,5 +1,6 @@
 """Turn-scoped projection. The transcript is append-only. The available MCP set can only shrink."""
 import hashlib,json,re
+from collections.abc import Callable
 from pydantic_ai import Tool, FunctionToolset, ModelRetry
 from agent_runtime.providers import Problem
 from agent_runtime.resources import tools, servers
@@ -27,7 +28,14 @@ class RuntimeView:
         self.shelf={}
         self.keys={}
         self.helpers=[]
-        self.eligible = None
+        self.eligible: Callable[[str], bool] = lambda name: True
+        self.exhausted: set[str] = set()
+        self.prefix = []
+        self.packed = False
+        self.skill_names: set[str] = set()
+        self.output_mode = "tool"
+        self.constraint_phase = "always"
+        self.stop_reason: str | None = None
         self.extra=[]
         self.params=policy.resolve(d.policies,'context')[1]
         self.managed=d.policies.get('context',policy.Binding(id='default')).id=='managed'
@@ -170,7 +178,7 @@ class RuntimeView:
 
     def allowed(self):
         names = (self.direct | self.loaded | {x.name for x in self.helpers}) - getattr(self, 'exhausted', set())
-        return set(filter(self.eligible, names)) if self.eligible else names
+        return set(filter(self.eligible, names))
 
     def toolset(self,bound):
         return FunctionToolset(tools=[*bound,*self.helpers]).filtered(lambda ctx,t:t.name in self.allowed())

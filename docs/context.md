@@ -91,6 +91,14 @@ runtime = project.runtime(spec, options=agentic())
 | `preserve` | `["questions", "evidence", "references"]` | 分别保留已缩写轮的原问、各轮的 `past_only` 事实、指定轮次的 `referenced` 原文。去掉 `references` 后传 `reference` 会报错 |
 | `compress` | `shorten_answers()` | 选择摘要模型、提示词和后台运行参数 |
 
+### 用原生消息追加近期问答
+
+`segmented_history(layout="messages")` 将已完成的摘要块作为固定的历史消息，原始问答按 `user` 和 `assistant` 成对追加。历史事实保存在旧回答的 `past_only`，显式引用保留指定轮原文。托管会话自动组装。自管历史可把 `prepare_history` 的返回值直接传给 `runtime.ask(..., context_note=note)`，也可用 `history.compose(rows, summaries, policy=policy)` 组装。消息列表只接受用户问题、历史说明和对应的助手答复。历史只能提供一次。
+
+默认的 `layout="packed"` 仍返回一个 JSON 字符串。两种布局共用授权后的历史、分块规则与校验。普通追加能复用相同的消息前缀，摘要写入会改变对应位置之后的前缀。选择布局时，在目标模型上同时比较 `usage.read`、`usage.input`、时延与答复质量。
+
+输入空间不足时，先缩短较早的工具回执，再滑出完整旧轮次，最后尝试已配置的最新结构化预览。当前问题、系统规则、已加载的 Skill 和最新查询的必要内容仍放不下时明确报错。自管应用提供的普通字符串按整体保留。
+
 ## 沿用业务已有的历史库
 
 应用每次从自己的数据库取出当前用户可见的完整有序记录。传给 `prepare_history` 的行包含正整数 `seq`、原问 `user` 和旧答 `answer`，还可附带 `past_only`。轮号要严格递增且唯一，按权限过滤后允许跳号。`past_only` 表示当时取得的事实，查询最新状态时应重新调用工具。
