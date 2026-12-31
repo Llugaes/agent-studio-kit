@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [业务接入](integration.md) · [上下文压缩](context.md)
 
-以下默认值以 3.2.0 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
+以下默认值以 3.2.1 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
 
 | 想控制什么 | 设置位置 |
 | --- | --- |

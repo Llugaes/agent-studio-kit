@@ -13,7 +13,7 @@ from .options import (agentic, RuntimeOptions, RuntimeLimits, ModelOptions, Tool
                       finish_on_no_progress, reserve_final_answer)
 from . import history, receipt_view as receipts, transport_policy as context
 
-__version__ = "3.2.0"
+__version__ = "3.2.1"
 __all__ = ["TraceSink", "agentic", "RuntimeOptions", "RuntimeLimits", "ModelOptions", "ToolOptions", "ToolLimit",
            "ContextOptions", "ReceiptOptions", "HistoryOptions", "SummaryOptions", "StepContext",
            "adaptive_preview", "segmented_history", "shorten_answers", "reuse_stable_reads",

@@ -1,10 +1,11 @@
 """Host-owned cache behavior under sparse history, partial failures and delayed replies."""
 
+import asyncio
 import json
 import unittest
 from unittest.mock import Mock
 
-from agent_runtime import segmented_history, shorten_answers
+from agent_runtime import TraceSink, segmented_history, shorten_answers
 from agent_runtime.segment_cache import CachedBlock, SegmentQueue
 
 
@@ -48,6 +49,36 @@ class SegmentedCache(unittest.IsolatedAsyncioTestCase):
         return self.queue.prepare_history(
             "session", self.rows, self.saved, generate=self.generate,
             cache_key=lambda material: ",".join(str(x[0]) for x in material), **options
+        )
+
+    async def test_host_compress_signature_with_background_tracing(self):
+        class HostQueue(SegmentQueue):
+            async def compress(self, owner, key, rows, generate, model):
+                await asyncio.sleep(0)  # Let both jobs enter the host before either reads its trace.
+                return await super().compress(owner, key, rows, generate, model)
+
+        records = []
+        queue = HostQueue(
+            self.policy, claim=self.claim, save=self.queue.save, measure=self.queue.measure,
+            trace_sink=TraceSink(records.append),
+        )
+        receipts = {"first": {}, "second": {}}
+        for turn, seq in (("first", 13), ("second", 17)):
+            queue.prepare_history(
+                turn, self.rows, self.saved, generate=self.generate, turn_id=turn,
+                include=lambda row, seq=seq: row["seq"] == seq, receipt=receipts[turn],
+            )
+        await queue.drain()
+
+        for receipt in receipts.values():
+            self.assertEqual(receipt["status"], "finished")
+            self.assertTrue(receipt["accepted"])
+        self.assertCountEqual(self.batches, [[13], [17]])
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all(record["applied"] for record in records))
+        self.assertEqual(
+            {record["turn_id"]: record["summary"] for record in records},
+            {"first": {"13": "ok"}, "second": {"17": "ok"}},
         )
 
     async def test_truncation_backoff_split_and_independent_hits(self):

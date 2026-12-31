@@ -9,19 +9,19 @@
 | 设置单次模型超时、工具调用次数、并发和整轮预算 | [参数与生效顺序](https://github.com/Llugaes/agent-studio-kit/blob/main/docs/configuration.md) |
 | 控制长工具结果、保留最近几轮、接自己的摘要服务 | [上下文压缩与自定义](https://github.com/Llugaes/agent-studio-kit/blob/main/docs/context.md) |
 
-[更新日志](https://github.com/Llugaes/agent-studio-kit/blob/main/CHANGELOG.md) · [3.2.0 分段历史与按需加载](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.0/docs/configuration.md) · [分块摘要接入示例](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.0/docs/context.md)
+[更新日志](https://github.com/Llugaes/agent-studio-kit/blob/main/CHANGELOG.md) · [3.2.1 分段历史与按需加载](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.1/docs/configuration.md) · [分块摘要接入示例](https://github.com/Llugaes/agent-studio-kit/blob/v3.2.1/docs/context.md)
 
 ## 安装
 
 使用 Python 3.12 或更高版本。在已激活的虚拟环境中运行以下命令。首次使用 Python 可以先看[虚拟环境和项目依赖](https://github.com/Llugaes/agent-studio-kit/blob/main/docs/integration.md)。安装名是 `leap-agent-studio-runtime`，代码里导入 `agent_runtime`。
 
 ```sh
-python -m pip install "leap-agent-studio-runtime==3.2.0"
+python -m pip install "leap-agent-studio-runtime==3.2.1"
 python -m pip check
 python -c "import agent_runtime; print(agent_runtime.__version__)"
 ```
 
-最后一条命令应输出 `3.2.0`。如果项目已经有 `pyproject.toml`，把 `"leap-agent-studio-runtime==3.2.0"` 加到已有的 `[project].dependencies` 数组中。后续升级时修改版本、更新依赖锁，再按项目流程安装。业务仓库只需维护依赖声明和自己的代码。[PyPI 版本页](https://pypi.org/project/leap-agent-studio-runtime/3.2.0/)
+最后一条命令应输出 `3.2.1`。如果项目已经有 `pyproject.toml`，把 `"leap-agent-studio-runtime==3.2.1"` 加到已有的 `[project].dependencies` 数组中。后续升级时修改版本、更新依赖锁，再按项目流程安装。业务仓库只需维护依赖声明和自己的代码。[PyPI 版本页](https://pypi.org/project/leap-agent-studio-runtime/3.2.1/)
 
 ## 跑通第一个 Agent
 

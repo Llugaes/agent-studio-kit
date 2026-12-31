@@ -9,12 +9,15 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from contextvars import Context
+from contextvars import Context, ContextVar
 from typing import NamedTuple
 from uuid import uuid4
 
 from agent_runtime import history, tracing
 from agent_runtime.checkpoints import digest
+
+
+_compression_step: ContextVar[tracing.Step | None] = ContextVar("compression_step", default=None)
 
 
 class CachedBlock(NamedTuple):
@@ -105,7 +108,12 @@ class SegmentQueue:
         try:
             with tracing.turn(self.trace_sink, turn_id):
                 with tracing.step("compression", first=rows[0]["seq"], last=rows[-1]["seq"]) as trace:
-                    cost = await self.compress(owner, key, rows, generate, model, trace=trace)
+                    # Hosts can override compress with the original five positional arguments.
+                    token = _compression_step.set(trace)
+                    try:
+                        cost = await self.compress(owner, key, rows, generate, model)
+                    finally:
+                        _compression_step.reset(token)
                     trace.meta.update(applied=bool(cost and cost["accepted"]))
             if receipt is not None:
                 if cost is None:
@@ -124,6 +132,8 @@ class SegmentQueue:
         await asyncio.gather(*(asyncio.shield(task) for task in self.pending.values()))
 
     async def compress(self, owner, key, rows, generate, model, *, trace=None):
+        if trace is None:
+            trace = _compression_step.get()
         lease = uuid4().hex
         now = time.time()
         attempts = await asyncio.to_thread(self.claim, owner, key, lease, now)
