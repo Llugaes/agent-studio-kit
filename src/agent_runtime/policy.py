@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Literal
 from pydantic import Field,ValidationError
 from agent_runtime.graph import Strict, clean
-from agent_runtime.providers import Problem, completion
+from agent_runtime.providers import ModelBlocked, Problem, completion
 import json,inspect,asyncio,copy
 from agent_runtime import claim_evidence as evidence
 from agent_runtime import inline_evidence as inline
@@ -245,6 +245,8 @@ async def inline_check(p,r):
 async def check_proof(p,r,reviewer):
     try:
         proof=await reviewer(p,r,r.meter)
+    except ModelBlocked:
+        raise
     except Exception as exc:
         detail=str(exc) if isinstance(exc,Problem) and str(exc) in ('答复超出逐项核查范围','核查未覆盖整份答复','检查预算不足') else '无法完成核查 · '+type(exc).__name__
         return Verdict(status='allow' if p.observe else 'hold',reason=detail,

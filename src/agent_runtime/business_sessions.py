@@ -58,7 +58,7 @@ def _check_input(record, text, identity):
 
 def _public(run):
     result = dict(status=run['status'], request=run['request'], actions=_actions(run['tools']),
-                  usage=cache_stats([m['usage'] for m in run['models'].values()]))
+                  usage=cache_stats(checkpoints.model_usage(run)))
     for field in ("turn_id", "error", "error_category", "stop_reason"):
         if run.get(field):
             result[field] = run[field]
@@ -342,7 +342,8 @@ class BusinessSessions:
                 state['active']=run
                 return _public(run),None
             state.pop('active')
-            public={k:result[k] for k in ('answer','status','usage','revision')}
+            public={k:result[k] for k in ('answer','status','revision')}
+            public["usage"] = cache_stats(journal.usage)
             public.update(request=request, actions=_actions(run["tools"]))
             for key in ('reply','projectRevision','runtime','turn_id','stop_reason'):
                 if key in result:public[key]=result[key]

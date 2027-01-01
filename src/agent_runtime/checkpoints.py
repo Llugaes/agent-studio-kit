@@ -4,7 +4,7 @@ import hashlib
 import json
 from contextvars import ContextVar
 from uuid import uuid4
-from agent_runtime.providers import Problem
+from agent_runtime.providers import Problem, check_choice
 
 active = ContextVar('active_checkpoint', default=None)
 # For hosts that already support idempotency. Never inject parameters into MCP.
@@ -13,9 +13,20 @@ operation_key = ContextVar('operation_key', default=None)
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
+
+def model_usage(run):
+    if "modelUsage" in run:
+        return run["modelUsage"]
+    # Older checkpoints recorded one receipt per saved decision.
+    models = run["models"]
+    return [models[key]["usage"] for key in sorted(models, key=int)]
+
+
 class Journal:
     def __init__(self, run, save, modes, limit):
         self.run, self.save, self.modes, self.limit = run, save, modes, limit
+        self.usage = model_usage(run)
+        run["modelUsage"] = self.usage
         self.lock = asyncio.Lock()
         self.paused = False
 
@@ -33,6 +44,7 @@ class Journal:
             if execution:
                 execution.attempts = prior.get("attempts", number)
             calls.append(prior['usage'])
+            check_choice(prior["response"]["choices"][0])
             return prior['response'], prior['budget']
         response, budget, signature = await send()
         # Keep only the public assistant decision, not provider reasoning or opaque metadata.

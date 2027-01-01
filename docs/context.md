@@ -353,7 +353,7 @@ ready = queue.prepare_history(
 
 `ready` 直接返回以整数轮号为键的摘要映射。传给 `history.compose` 时将键转成字符串。每次准备历史最多启动一个后台任务。遇到长度截断，退避期间仍可处理后续块，退避结束后对原块二分，子块独立缓存。单行截断按原块退避。进程停止时调用 `await queue.drain()`。
 
-- `source_key(material)` 和异步的 `generate(material)` 接收轮号、原问、原答三元组列表。键要覆盖权限、模型、连接和材料。后台任务在独立的上下文中运行，请显式绑定模型连接和超时。生成器返回带 `usage` 的聊天回包，只有 `finish_reason="stop"` 且模型和摘要校验通过才采纳。
+- `source_key(material)` 和异步的 `generate(material)` 接收轮号、原问、原答三元组列表。键要覆盖权限、模型、连接和材料。后台任务在独立的上下文中运行，请显式绑定模型连接和超时。生成器返回带 `usage` 的聊天回包，只有 `finish_reason="stop"`、`message.refusal` 为空且模型和摘要校验通过才采纳。过滤、拒答或截断时保留原答，已返回的用量计入本次尝试。
 - `claim(owner, key, lease, now)` 原子认领，返回已有尝试列表，已完成或租约有效时返回 `None`。`save(owner, key, lease, summaries, attempts, retry_at)` 仅在租约仍匹配时保存并返回成功标志。两个同步函数运行在线程池中。时间戳单位为秒。
 - `measure(usage, elapsed_ms)` 返回每次尝试要额外记录的字段，调用失败时需兼容 `usage=None`。摘要无效或截断时仍记录尝试，`summaries` 为 `None`。可选的 `include(row)` 在分块后筛选待摘要的行，读取已有完整块时沿用原缓存。
 

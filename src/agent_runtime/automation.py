@@ -22,7 +22,7 @@ from jsonschema import Draft202012Validator, ValidationError as SchemaError
 from agent_runtime.providers import ROOT, Problem, models, completion, cache_stats, CUSTOM
 from .registry import CatalogMap, notify, check_access, permitted
 from . import structured, tracing
-from .providers import AccessDenied, MissingEvidence
+from .providers import AccessDenied, MissingEvidence, ModelBlocked
 from .history import summary_positions
 from agent_runtime.graph import ID, Strict, Graph, Ask, issues, clean
 from agent_runtime.resources import tools, servers, skills, session, active_data, mcp_result
@@ -634,7 +634,7 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                     trace.meta.setdefault("category", category)
                     if not isinstance(exc, (ModelRetry, asyncio.CancelledError)) and "category" not in span:
                         step(kind="tool_error", name=a.name, op=a.op, category=trace.meta["category"], round=decision)
-                    if (journal or not safe or d.parallelism == 1 or isinstance(exc, AccessDenied)
+                    if (journal or not safe or d.parallelism == 1 or isinstance(exc, (AccessDenied, ModelBlocked))
                             or not isinstance(exc, (TimeoutError, Problem, ConnectionError))):
                         raise
                     out={'success':False,'error':'本次只读调用未完成，缺失信息不可作为事实。','reason':type(exc).__name__}
@@ -834,7 +834,7 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                                     replacement=shorter
                                     verdict.proof=report
                                     verdict.reason='已核对保留的结论，合并了重复引用。'
-                except execution.Deadline:
+                except (execution.Deadline, ModelBlocked):
                     raise
                 except Exception as exc:
                     verdict=policy.Verdict(status='hold',reason='策略检查不可用，本轮暂停。'+type(exc).__name__)
@@ -905,24 +905,28 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             root=exc
             while not isinstance(root,Problem) and root.__cause__ and root.__cause__ is not root:
                 root=root.__cause__
-            if isinstance(root, MissingEvidence):
+            if isinstance(root, (MissingEvidence, ModelBlocked)):
                 status = "hold"
                 answer = ""
-                step(kind="policy", name="缺少答复依据", status=status, text=str(root))
-            elif isinstance(root, AccessDenied):
-                extra["error_category"] = "access_denied"
-            if not isinstance(root, MissingEvidence):
+                if isinstance(root, ModelBlocked):
+                    extra["stop_reason"] = root.reason
+                    name = "模型未提供可用答复"
+                else:
+                    extra["stop_reason"] = "missing_evidence"
+                    name = "缺少答复依据"
+                step(kind="policy", name=name, status=status, text=str(root))
+            else:
+                if isinstance(root, AccessDenied):
+                    extra["error_category"] = "access_denied"
                 error=str(root) if isinstance(root,Problem) else ("达到调用上限" if 'Limit' in type(exc).__name__ else '执行失败 · '+type(root).__name__)
                 step(kind="error",text=error,name="运行结束")
     if error and events[-2]["kind"] == "tool_error":
         extra["error_category"] = events[-2]["category"]
-    if run:
-        extra["stop_reason"] = next((e["reason"] for e in reversed(run.events) if e["phase"] == "stop"),
-                                    getattr(view, "stop_reason", None))
-    elif getattr(view, "stop_reason", None):
-        extra["stop_reason"] = view.stop_reason
-    if status == "hold" and not error:
-        extra["stop_reason"] = "missing_evidence"
     if error:
         extra["stop_reason"] = extra.get("error_category", "error")
+    elif run and status != "hold":
+        extra["stop_reason"] = next((e["reason"] for e in reversed(run.events) if e["phase"] == "stop"),
+                                    getattr(view, "stop_reason", None))
+    elif status != "hold" and getattr(view, "stop_reason", None):
+        extra["stop_reason"] = view.stop_reason
     return dict(**extra,status='error' if error else status,attempts=attempts,id=uuid.uuid4().hex[:12],revision=fingerprint(d.model_dump()),definition=d.model_dump(),text=turn.text,case=turn.case,answer=answer,events=events,wire=wire,usage=cache_stats(calls),history=len(history),messages=messages,at=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-start,2),error=error)

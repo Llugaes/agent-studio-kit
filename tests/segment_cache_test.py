@@ -81,6 +81,21 @@ class SegmentedCache(unittest.IsolatedAsyncioTestCase):
             {"first": {"13": "ok"}, "second": {"17": "ok"}},
         )
 
+    async def test_refused_summary_keeps_original_and_cost(self):
+        async def refused(material):
+            data = await self.generate(material)
+            data["choices"][0]["message"]["refusal"] = "declined"
+            return data
+
+        receipt = {}
+        self.queue.prepare_history(
+            "session", self.rows, self.saved, generate=refused,
+            include=lambda row: row["seq"] == 13, receipt=receipt,
+        )
+        await self.queue.drain()
+        self.assertEqual((receipt["accepted"], receipt["truncated"], receipt["billed"]), (False, False, 11))
+        self.assertIsNone(next(iter(self.saved.values())).summaries)
+
     async def test_truncation_backoff_split_and_independent_hits(self):
         self.assertEqual(self.prepare(), {})
         await self.queue.drain()

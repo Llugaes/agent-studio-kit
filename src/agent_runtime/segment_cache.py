@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from agent_runtime import history, tracing
 from agent_runtime.checkpoints import digest
+from agent_runtime.providers import check_choice
 
 
 _compression_step: ContextVar[tracing.Step | None] = ContextVar("compression_step", default=None)
@@ -153,6 +154,7 @@ class SegmentQueue:
                 trace.capture(usage=usage)
             choice = response["choices"][0]
             truncated = choice["finish_reason"] == "length"
+            check_choice(choice)
             if choice["finish_reason"] != "stop":
                 raise ValueError("Incomplete summary")
             if model is not None and response.get("model", model) != model:

@@ -87,6 +87,8 @@ jobs:
       - name: Verify release scenarios, provider requests and session replay
         run: |
           test -s tests/release_test.py
+          test -s tests/response_test.py
+          test -s tests/segment_cache_test.py
           python -I -m unittest discover -v -s tests -p "*_test.py"
           python -I examples/check_integration.py
       - name: Run the integration examples

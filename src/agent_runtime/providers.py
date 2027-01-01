@@ -20,6 +20,23 @@ class AccessDenied(Problem):pass
 class MissingEvidence(Problem):
     """Stop this turn without asking the model to invent a missing observation."""
 
+class ModelBlocked(Problem):
+    """A provider rejection is terminal. Keep the reason, not the rejected text."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("模型服务过滤了本次输出。" if reason == "content_filter" else "模型拒绝了本次请求。")
+
+
+def check_choice(choice):
+    if choice.get("finish_reason") == "content_filter":
+        raise ModelBlocked("content_filter")
+    if (choice.get("message") or {}).get("refusal"):
+        raise ModelBlocked("refusal")
+    if choice.get("finish_reason") == "length":
+        raise Problem("模型输出达到上限，请缩小本次修改范围。")
+
+
 def check_context_error(data):
     error = data.get('error') if isinstance(data,dict) else None
     if isinstance(error,dict) and (error.get('code') in ('context_length_exceeded','context_window_exceeded') or error.get('type')=='context_length_exceeded'):
@@ -118,7 +135,12 @@ async def _completion(key,body,calls,stage,trace):
     calls.append(dict(stage=stage,responseKey=hashlib.sha256(data['id'].encode()).hexdigest()[:16] if data.get('id') else None,model=data.get("model") or model,input=i,output=o,read=read,ms=round(1000*(monotonic()-start))))
     trace.meta.update(response_key=calls[-1]["responseKey"], input=i, output=o, read=read,
                       finish_reason=data["choices"][0].get("finish_reason"))
-    if data["choices"][0].get("finish_reason")=="length":raise Problem("模型输出达到上限，请缩小本次修改范围。")
+    # Only actual provider responses pass here. Replaying a checkpoint never does.
+    from .checkpoints import active
+    journal = active.get()
+    if journal is not None:
+        journal.usage.append(calls[-1])
+    check_choice(data["choices"][0])
     for choice in data["choices"]:
         m=choice.get("message") or {}
         if 'content' in m:m['content']=visible_answer(m['content'])
