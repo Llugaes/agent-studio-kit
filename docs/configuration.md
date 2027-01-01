@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [业务接入](integration.md) · [上下文压缩](context.md)
 
-以下默认值以 3.3.1 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
+以下默认值以 3.3.2 的 `project.runtime(definition, options=agentic())` 为准。项目默认值、定义选项、实例选项和宿主上限全部省略时，运行库沿用兼容模式，`runtime.explain()["options"]` 为 `None`。新项目建议显式传入 `agentic()`，这样可以直接核对超时、预算和执行记录。
 
 | 想控制什么 | 设置位置 |
 | --- | --- |
@@ -231,5 +231,6 @@ project = Project("revision-2", trace_sink=sink)
 - 建好实例后看 `runtime.explain()` 的 `options`、`sources`、`tools`、`history_mode` 和 `worker_required`。后者提示自动处理历史需要的后台任务，实际启动由业务负责。
 - 执行后看 `result["runtime"]` 的 `model_requests`、`business`、`helper` 和 `events`。`phase="input"` 事件会给出 `before`、`after`、`pruned`、`retried`，可定位发送前做过的精简。
 - 模型返回 `finish_reason="content_filter"` 或非空的 `message.refusal` 时，当前请求以 `hold` 结束，`stop_reason` 分别为 `content_filter` 或 `refusal`。运行库丢弃该次答复和工具指令。业务方应向用户提供合适的提示，通过 `actions` 核实此前已完成的写入。自定义模型适配器须在转码前保留这些标志和 `usage`。
-- `result["usage"]` 记录已取得的模型用量。托管会话遇到 `finish_reason="length"` 会中断，`inspect`、恢复和取消的结果均包含截断尝试的已知用量。恢复时按新增的实际请求累计，重放已保存的决策只计原来一次。后台摘要另看 `await sessions.compression_status(session_id)` 中的 `last`。
+- 模型返回 `finish_reason` 为 `abort`、`server_interrupted`、`aborted` 或 `insufficient_system_resource` 时，即使答复或工具参数完整，运行库也会丢弃该次输出。单轮调用返回 `error`，托管请求进入 `interrupted`。自定义适配器应在解析正文前透传结束原因和用量。升级前保存的中断决策在审批或恢复时也会被拦截，可取消该请求并重新发起。
+- `result["usage"]` 记录已取得的模型用量。托管会话遇到上述中断或 `finish_reason="length"` 截断时，`inspect`、恢复和取消的结果均包含该次尝试的已知用量。恢复时按新增的实际请求累计，重放已保存的决策只计原来一次。后台摘要另看 `await sessions.compression_status(session_id)` 中的 `last`。
 - 要接入监控，可传 `Project(..., observe=fn)`，同步回调签名为 `fn(event, **attrs)`。重点记录 `runtime_budget`、`before_model_call`、`after_model_call`、`before_tool_call`、`after_tool_call` 和 `on_turn_end` 的状态和事件时间，用前后两个事件计算耗时。业务写入以实际结果为准，观察回调只用于记录。

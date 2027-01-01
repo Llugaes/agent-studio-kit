@@ -10,6 +10,9 @@ from agentic_test import response, setup
 from runtime_test import contract
 
 
+INTERRUPTIONS = ("abort", "server_interrupted", "aborted", "insufficient_system_resource")
+
+
 def reply(signal, *, text=None, tool=None, **args):
     data = response(text, tool, **args)
     # Reused response IDs must never collapse distinct provider requests.
@@ -223,7 +226,7 @@ class ResponseSafety(unittest.IsolatedAsyncioTestCase):
 
     async def test_managed_summaries_do_not_replace_history_with_blocked_text(self):
         for segmented in (True, False):
-            for signal in ("content_filter", "refusal", "empty"):
+            for signal in ("content_filter", "refusal", "empty", *INTERRUPTIONS):
                 with self.subTest(segmented=segmented, signal=signal):
                     await self.check_summary(segmented, signal)
 

@@ -29,12 +29,15 @@ class ModelBlocked(Problem):
 
 
 def check_choice(choice):
-    if choice.get("finish_reason") == "content_filter":
+    reason = choice.get("finish_reason")
+    if reason == "content_filter":
         raise ModelBlocked("content_filter")
     if (choice.get("message") or {}).get("refusal"):
         raise ModelBlocked("refusal")
-    if choice.get("finish_reason") == "length":
+    if reason == "length":
         raise Problem("模型输出达到上限，请缩小本次修改范围。")
+    if reason in ("abort", "server_interrupted", "aborted", "insufficient_system_resource"):
+        raise Problem("模型服务中断了本次生成。")
 
 
 def check_context_error(data):
