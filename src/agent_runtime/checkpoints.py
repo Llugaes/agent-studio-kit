@@ -19,32 +19,32 @@ class Journal:
         self.lock = asyncio.Lock()
         self.paused = False
 
-    async def decision(self, number, obj, calls, send, projections=None, limit=None, window=None):
+    async def decision(self, number, obj, calls, send, prepare):
         from .execution import current
         execution = current.get()
-        signature = digest(obj)
         prior = self.run['models'].get(str(number))
         if prior:
-            if prior['signature'] != signature:
+            # Earlier records projected once per decision, before connection retries.
+            attempt = prior.get("projectedAttempt", max(number, execution.attempts + 1) if execution else number)
+            budget = prior["budget"]
+            signature, _ = prepare(attempt, budget["retried"] and not budget.get("reduced"))
+            if prior['signature'] != signature or ("sent" in prior and prior["sent"] != digest(obj)):
                 raise Problem('恢复时模型输入已变化，停止重放。')
             if execution:
                 execution.attempts = prior.get("attempts", number)
             calls.append(prior['usage'])
-            if prior['budget']['pruned']:
-                from agent_runtime.transport_policy import fit
-                fit(obj,limit,projections=projections,window=window)
-                if prior['budget']['retried']:fit(obj,limit,retry=True,projections=projections,window=window)
-                if prior.get("sent") and prior["sent"] != digest(obj):
-                    raise Problem("恢复时模型输入已变化，停止重放。")
             return prior['response'], prior['budget']
-        response, budget = await send()
+        response, budget, signature = await send()
         # Keep only the public assistant decision, not provider reasoning or opaque metadata.
         choice = response['choices'][0]
         message = choice['message']
         replay = {k: response[k] for k in ('id','model','created','object','usage') if k in response}
         replay['choices'] = [dict(index=0, finish_reason=choice.get('finish_reason'),
                                  message={k: message[k] for k in ('content','tool_calls','role','refusal') if k in message})]
-        self.run['models'][str(number)] = dict(signature=signature, sent=digest(obj) if budget['pruned'] else signature, response=replay, usage=calls[-1], budget=budget)
+        self.run['models'][str(number)] = dict(
+            signature=signature, sent=digest(obj), response=replay, usage=calls[-1], budget=budget,
+            projectedAttempt=execution.attempts if execution else number,
+        )
         if execution:
             self.run["models"][str(number)]["attempts"] = execution.attempts
         await self.save()
@@ -80,6 +80,11 @@ class Journal:
                 raise Problem('等待业务确认。')
             if item['state'] != 'ready' and mode != 'read':
                 raise Problem('不能再次执行该操作。')
+            from .execution import current
+            execution = current.get()
+            if (mode != "read" and execution and "reserve_final_answer" in execution.options.tools.rules
+                    and max(execution.attempts, self.run.get("modelAttempts", 0)) >= execution.max_calls):
+                raise Problem("没有剩余的模型答复机会，未执行写入。")
             item['state'] = 'running'
             # Fence the worker and commit intent before dispatch.
             await self.save()

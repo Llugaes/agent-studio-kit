@@ -65,13 +65,21 @@ def compose(rows, summaries=None, *, reference=None, policy=None):
     return compact(payload)
 
 
+class _SummaryMessage(dict):
+    """Mark generated blocks without adding fields to the host's chat protocol."""
+
+
+def summary_positions(messages):
+    return [i for i, m in enumerate(messages) if isinstance(m, _SummaryMessage)]
+
+
 def _messages(data, quoted, policy):
     """Keep completed blocks stable. Append raw pairs without closing a shared JSON array."""
     messages = []
     block = []
     def flush():
         if block:
-            messages.append(dict(role="user", content=compact({"history": block})))
+            messages.append(_SummaryMessage(role="user", content=compact({"history": block})))
             block.clear()
 
     for entry in data:

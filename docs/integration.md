@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运行参数](configuration.md) · [上下文压缩](context.md)
 
-本文使用 `leap-agent-studio-runtime 3.2.1`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
+本文使用 `leap-agent-studio-runtime 3.3.0`。如果只想验证工具调用，先运行[首页的离线库存助手](../README.md#跑通第一个-agent)。下面的真实模型示例可以单独运行。
 
 [安装](#1-安装到项目环境) · [真实模型和工具](#2-连接模型并注册业务工具) · [会话](#3-决定谁保存对话) · [审批与状态](#4-处理工具权限与结果) · [排错](#5-常见接入问题)
 
@@ -15,7 +15,7 @@
 | macOS / Linux | `python3 -m venv .venv` | `source .venv/bin/activate` |
 | Windows PowerShell | `python -m venv .venv` | `.\.venv\Scripts\Activate.ps1` |
 
-临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.2.1"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
+临时试用时直接运行 `python -m pip install "leap-agent-studio-runtime==3.3.0"`。业务项目把依赖写入 `pyproject.toml`。已有项目只需把下面的依赖项加入原数组。空目录验证可以把整段保存为 `pyproject.toml`，其中 `py-modules = []` 表示这个练习项目只安装依赖。
 
 ```toml
 [build-system]
@@ -27,7 +27,7 @@ name = "inventory-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "leap-agent-studio-runtime==3.2.1",
+    "leap-agent-studio-runtime==3.3.0",
 ]
 
 [tool.setuptools]
@@ -40,7 +40,7 @@ python -m pip check
 python -c "import agent_runtime; print(agent_runtime.__version__, agent_runtime.__file__)"
 ```
 
-确认版本为 `3.2.1`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.2.1"`。SQLite 使用标准库。
+确认版本为 `3.3.0`，路径位于当前环境的 `site-packages`。使用 PostgreSQL 存储会话时，将依赖改成 `"leap-agent-studio-runtime[postgres]==3.3.0"`。SQLite 使用标准库。
 
 ## 2. 连接模型并注册业务工具
 
@@ -186,6 +186,8 @@ if __name__ == "__main__":
 - **隔离**。`namespace` 标识应用或数据集，`scope` 标识服务端确认的可见范围，`session` 标识会话。权限视图变化时切换 `scope`。对会话和请求的读取、恢复、审批都应重新核对调用者权限。
 - **重试**。`request` 标识一次逻辑提问。网络重试复用同一个值，下一条新消息分配新值。同一请求 ID 更换问题、同一会话还有未完成请求时会产生冲突。先用 `await sessions.inspect(session, request)` 确认状态。
 
+新请求同时绑定 `reference` 和可选的 `input_key`。宿主从已授权的稳定业务输入生成一个 1 至 512 字符的非空键，例如 `await sessions.ask("s", "r", "还有多少？", reference=2, input_key="warehouse-east:A001")`。引用轮次要求分段历史。重试时保留原键，改动任一绑定项会抛出 `agent_runtime.business_sessions.Conflict`。动态时间、刷新后的余额等 `context` 内容默认沿用首次请求。旧存档缺少输入指纹时按原问题比对，切换业务目标请使用新请求 ID。
+
 ## 4. 处理工具权限与结果
 
 `register_tool(..., access=...)` 需要显式声明权限。可用 `runtime.sessions(..., access={"inventory": "deny"})` 在会话层进一步限制。
@@ -210,29 +212,41 @@ if __name__ == "__main__":
 
 写工具可以从 `operation_key.get()`（从 `agent_runtime` 导入 `operation_key`） 取得本次操作标识，作为下游幂等键。审批人的 `actor` 来自业务认证。绑定、参数校验、权限或会话冲突也可能直接抛出异常，服务入口需要处理异常和返回状态两种情况。
 
+托管结果及 `inspect` 的 `actions` 逐项返回写工具名 `tool`、幂等标识 `action` 和执行状态 `state`。只读查询的列表为空。等待审批、拒绝或执行前取消为 `not_executed`，调用在途或结果待核对为 `unknown`，工具已返回或宿主已核对为 `done`。业务成功由宿主按下游回执确认。取消只终止后续处理，已经完成的动作仍为 `done`。旧存档从已有动作日志补全列表。
+
+用 `turn_id` 关联同一请求的运行尝试。每次运行结束会触发 `on_turn_end` 和追踪步骤 `finish`。托管状态提交后另发 `on_session_status` 和 `session_status` 步骤，包含审批等待、拒绝、取消、恢复后的结果。查询和存档重放静默。诊断回调按尽力交付处理，恢复时以 `inspect` 为准。业务按请求统计最终结果，按实际模型请求统计消耗，前台采纳哪条答复由应用记录。
+
 ## 结构化答复与工具共用
+
+下例适用于宿主已确认本轮必查 A001 的情况。动态目标应从本轮授权输入获取，避免并发请求共用可变目标。`tool_results` 从当前校验收到的事件中筛选工具名及指定参数，按完成顺序返回有效结果，跳过参数错误、重复提示和带失败标志的回执。工具自定义状态、对象和字段语义由宿主核对。示例保留库存 0、已查询且无记录的 null。允许直接回答的场景可跳过必查校验。
+
+`MissingEvidence` 以 `status="hold"`、`stop_reason="missing_evidence"` 结束本次请求，宿主可追问或人工处理。只有模型能根据现有信息修正时才抛 `ModelRetry`。
 
 已有 `OutputContract` 默认用 `final_result`。需要供应商原生 JSON Schema 时，给协议设置 `mode="native"`。SDK 通过 Pydantic AI 的 `NativeOutput` 生成 `response_format`。也可以直接交给协议 `NativeOutput(Reply)`，或在原生模式用 `settings["response_format"]` 传完整的 JSON Schema 参数。宿主始终按自己的输出类型校验结果。
 
 ```python
 from pydantic import BaseModel
 from pydantic_ai import ModelRetry
-from agent_runtime import OutputContract
+from agent_runtime import OutputContract, MissingEvidence, tool_results
 
 class Reply(BaseModel):
     quantity: int | None
 
-def check_stock(output, events):
-    reads = [e for e in events if e.get("op") == "inventory" and e["kind"] == "local"]
-    if not reads or output.quantity != reads[-1]["result"]["quantity"]:
-        raise ModelRetry("请依据本轮库存查询的 quantity 作答。")
-    return output
+def stock_validator(sku):
+    def check(output, events):
+        reads = tool_results(events, "inventory", arguments={"sku": sku})
+        if not reads or reads[-1].get("sku") != sku or "quantity" not in reads[-1]:
+            raise MissingEvidence("缺少目标商品的本轮查询结果")
+        if output.quantity != reads[-1]["quantity"]:
+            raise ModelRetry("请依据本轮库存查询的 quantity 作答。")
+        return output
+    return check
 
 project.register_contract("stock_reply", OutputContract(
     output_type=Reply,
     mode="native",
     constraint_phase="final",
-    validate=check_stock,
+    validate=stock_validator("A001"),
     text=lambda output: output.model_dump_json(),
     render=lambda output, text: output.model_dump(),
 ))

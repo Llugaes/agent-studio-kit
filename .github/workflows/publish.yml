@@ -16,6 +16,7 @@ on:
       - "tests/**"
       - "examples/**"
       - "pyproject.toml"
+      - ".github/workflows/publish.yml"
 
 permissions:
   contents: read
@@ -83,7 +84,13 @@ jobs:
         run: |
           python -m pip install dist/*.whl
           python -m pip check
-          python -I -m unittest discover -s tests -p "*_test.py"
+      - name: Verify release scenarios, provider requests and session replay
+        run: |
+          test -s tests/release_test.py
+          python -I -m unittest discover -v -s tests -p "*_test.py"
+          python -I examples/check_integration.py
+      - name: Run the integration examples
+        run: |
           python -I examples/first_agent.py
           python -I examples/segmented_history.py
 

@@ -3,6 +3,7 @@ import hashlib,json,re
 from collections.abc import Callable
 from pydantic_ai import Tool, FunctionToolset, ModelRetry
 from agent_runtime.providers import Problem
+from agent_runtime.read_progress import Progress
 from agent_runtime.resources import tools, servers
 from agent_runtime import policy
 
@@ -30,6 +31,9 @@ class RuntimeView:
         self.helpers=[]
         self.eligible: Callable[[str], bool] = lambda name: True
         self.exhausted: set[str] = set()
+        self.progress: Progress | None = None
+        self.projections: dict[str, Callable] = {}
+        self.summary_positions: set[int] = set()
         self.prefix = []
         self.packed = False
         self.skill_names: set[str] = set()

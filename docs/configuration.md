@@ -135,7 +135,7 @@ print(result["runtime"])
 因此想走第二条路径，至少要留 `maxCalls=3`、`maxTools=2`，两类工具各能调用一次。`business_calls=3`、`helper_calls=1` 只是各自上限，若 `maxTools=3` 且先用完 3 次业务请求，辅助请求的剩余额度也为 0。
 
 - `reserve_final_answer()` 在最后一次模型请求或总工具预算耗尽时收起业务工具，给模型一次答复机会。`maxCalls=1` 时第一次就会收尾。
-- `reuse_stable_reads()` 对注册为 `access="read", stable=True` 的工具生效。同一轮请求相同工具和参数时复用前次依据，提示模型查看已有结果。重复请求仍占工具次数。仅对一轮内结果可复用的查询开启。
+- `reuse_stable_reads()` 对注册为 `access="read", stable=True` 的工具生效。同一轮请求相同工具和参数时，将第一次已授权的可见回执移到最后一次调用位置。原始问答历史保留首次回执。重复请求仍占工具次数。仅对一轮内结果可复用的查询开启。
 - `finish_on_no_progress()` 在稳定读连续两次未带来新结果时引导收尾。它依据稳定读的重复请求或相同结果计数。
 
 对结果中含动态查询词或时间戳的稳定读，可以在注册本地或 MCP 工具时传入 `progress_key=lambda result: result["matches"]`，由宿主指定有业务意义的可序列化结果。该值只参与进展判断，相同参数的复用仍按工具和参数决定。需要三条规则同时生效时传 `rules=[reuse_stable_reads(), finish_on_no_progress(), reserve_final_answer()]`。

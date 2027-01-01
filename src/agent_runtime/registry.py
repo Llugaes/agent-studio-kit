@@ -46,9 +46,29 @@ class CatalogMap(MutableMapping):
         return self._data().copy()
 
 
+def tool_results(events, tool, *, arguments=None):
+    """Select successful results from this validation's events, in completion order."""
+    from .checkpoints import digest
+
+    results = []
+    for event in events:
+        if event.get("op") != tool or event.get("kind") not in ("local", "mcp", "workflow"):
+            continue
+        if event.get("progress") in ("duplicate", "invalid") or "result" not in event:
+            continue
+        actual = event.get("args", {})
+        if arguments and any(k not in actual or digest(actual[k]) != digest(v) for k, v in arguments.items()):
+            continue
+        value = event["result"]
+        if isinstance(value, dict) and (value.get("error") or value.get("success") is False or value.get("ok") is False):
+            continue
+        results.append(value)
+    return results
+
+
 @dataclass(frozen=True)
 class OutputContract:
-    """Typed Pydantic AI output. validate may raise pydantic_ai.ModelRetry."""
+    """Typed Pydantic AI output. validate may raise MissingEvidence or pydantic_ai.ModelRetry."""
 
     output_type: type
     text: Callable[[Any], str]

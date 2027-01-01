@@ -43,6 +43,7 @@ class Progress:
         self.settings,self.d,self.seen=settings,d,seen
         self.pending={}
         self.done={}
+        self.reused = {}
         self.outputs=set()
         self.evidence=novelty.Evidence() if settings.novelty else None
         self.stalled=0
@@ -53,8 +54,6 @@ class Progress:
         from .execution import current
         run = current.get()
         rules = run.options.tools.rules if run else ()
-        if run:
-            n = max(n, run.attempts + 1)
         limited = n >= self.d.maxCalls or sum(self.seen.values()) >= self.d.maxTools
         stopping = self.stalled >= 2 and (self.settings.finish or "finish_on_no_progress" in rules)
         finish = limited and (self.settings.finish or "reserve_final_answer" in rules)
@@ -113,14 +112,16 @@ class Progress:
             await self.pending[key].wait()
         if key in self.done:
             self.stalled+=1
-            span.update(progress='duplicate',reusedFrom=self.done[key])
-            return '未重复执行。相同工具和参数已经请求过，参见本轮第 '+str(self.done[key])+' 次推理后的结果。没有新依据时请停止重试、说明缺口或追问。'
+            number, call_id = self.done[key]
+            self.reused[number, call_id] = (span["round"], span["callId"])
+            span.update(progress="duplicate", reusedFrom=number, reusedCallId=call_id)
+            return "本轮已读取，复用已授权的结果。"
         self.pending[key]=asyncio.Event()
         signal=self.pending[key]
         try:
             out=await execute()
             result=result_key(out)
-            self.done[key]=span['round']
+            self.done[key] = (span['round'], span['callId'])
             if result in self.outputs:
                 span['progress']='unchanged'
                 self.stalled+=1

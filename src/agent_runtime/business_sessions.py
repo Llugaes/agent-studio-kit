@@ -3,12 +3,12 @@ import asyncio
 import inspect
 import time
 from uuid import uuid4
-from agent_runtime.registry import bind
+from agent_runtime.registry import bind, notify
 from agent_runtime import checkpoints, tracing
 from agent_runtime import automation
 from agent_runtime import history_budget as budget
 from agent_runtime import policy
-from .history import Segments
+from .history import Segments, summary_positions
 from .options import apply_step
 from agent_runtime import resources
 from agent_runtime.providers import Problem, cache_stats, models
@@ -21,8 +21,43 @@ def _key(value):
         raise ValueError('Host must supply a nonempty opaque key')
     return value
 
+def _actions(tools):
+    actions = []
+    for item in tools.values():
+        if item.get("mode") not in ("allow", "approve"):
+            continue
+        state = item["state"]
+        if state == "running":
+            state = "unknown"
+        elif state in ("ready", "pending", "rejected"):
+            state = "not_executed"
+        actions.append(dict(tool=item["op"], action=item["action"], state=state))
+    return actions
+
+
+def _archived(record):
+    result = record["result"]
+    if "actions" not in result:
+        return {**result, "actions": _actions(record.get("audit", {}))}
+    return result
+
+
+def _archive(run, result, **details):
+    record = dict(text=run["text"], result=result, audit=run["tools"], **details)
+    if "input_digest" in run:
+        record["input_digest"] = run["input_digest"]
+    return record
+
+
+def _check_input(record, text, identity):
+    if text is None:
+        return
+    if record["text"] != text or record.get("input_digest", identity) != identity:
+        raise Conflict("同一请求标识不能更换问题、引用或业务输入。")
+
+
 def _public(run):
-    result = dict(status=run['status'], request=run['request'],
+    result = dict(status=run['status'], request=run['request'], actions=_actions(run['tools']),
                   usage=cache_stats([m['usage'] for m in run['models'].values()]))
     for field in ("turn_id", "error", "error_category", "stop_reason"):
         if run.get(field):
@@ -102,7 +137,7 @@ class BusinessSessions:
     async def inspect(self,session,request):
         def read(state,old):
             run=state.get('active')
-            if old:return old['result'],None
+            if old:return _archived(old),None
             return (_public(run) if run and run['request']==request else None),None
         return await self._edit(session,request,read)
 
@@ -146,13 +181,27 @@ class BusinessSessions:
         projected,_=budget.plan(d,runs[::-1],state['seq'],set(),note,65536,keep,policy.input_budget(d))
         return projected[::-1],note
 
-    async def ask(self,session,request,text,*,context='',reference=None):
+    def _committed(self, result):
+        """Notify after the transaction. Inspections and duplicate requests are silent."""
+        state = self.runtime._state
+        if state and result.get("turn_id"):
+            fields = dict(status=result["status"], stop_reason=result.get("stop_reason") or result["status"])
+            with bind(state), tracing.turn(state.trace_sink, result["turn_id"]):
+                notify("on_session_status", **fields)
+                if state.trace_sink:
+                    with tracing.step("session_status", **fields):
+                        pass
+        return result
+
+    async def ask(self,session,request,text,*,context='',reference=None,input_key=None):
         """Trusted host resolves session and optional context. A duplicate never grants approval."""
         if not isinstance(text,str) or not text.strip() or len(text)>5000 or not isinstance(context,str) or len(context)>8000:
             raise ValueError('Invalid message or host context')
         if reference is not None and (not self.segments or type(reference) is not int):
             raise ValueError("reference requires segmented history and an integer sequence")
-        return await self._drive(session,request,text,context,None,reference)
+        if input_key is not None:
+            _key(input_key)
+        return await self._drive(session,request,text,context,None,reference,input_key)
 
     async def resume(self,session,request):
         """Recover an interrupted run after its lease expires. No implicit approval."""
@@ -177,16 +226,17 @@ class BusinessSessions:
                 raise Conflict('写入结果待核对，不能取消。')
             state.pop('active')
             run.pop('waiting',None)
-            run.update(status='cancelled')
+            run.update(status='cancelled', stop_reason='cancelled')
             result=_public(run)
-            return result,dict(text=run['text'],result=result,audit=run['tools'],cancelledBy=_key(actor))
-        return await self._edit(session,request,close)
+            return result, _archive(run, result, cancelledBy=_key(actor))
+        return self._committed(await self._edit(session,request,close))
 
-    async def _drive(self,session,request,text,context,decision,reference=None):
+    async def _drive(self,session,request,text,context,decision,reference=None,input_key=None):
         with bind(self.runtime._state):
-            return await self._bound_drive(session,request,text,context,decision,reference)
+            return await self._bound_drive(session,request,text,context,decision,reference,input_key)
 
-    async def _bound_drive(self,session,request,text,context,decision,reference):
+    async def _bound_drive(self,session,request,text,context,decision,reference,input_key):
+        identity = checkpoints.digest([reference, input_key])
         token=uuid4().hex
         d=self.runtime.definition
         if _modes(self.runtime,self.access)!=(self.modes,self.catalog):
@@ -194,11 +244,12 @@ class BusinessSessions:
         def acquire(state,old):
             if old:
                 if decision:raise Conflict('该请求已经结束。')
-                if text is not None and old['text']!=text:raise Conflict('同一请求标识不能更换内容。')
-                return (None,old['result']),None
+                _check_input(old, text, identity)
+                return (None,_archived(old)),None
             run=state.get('active')
             if run:
-                if run['request']!=request or (text is not None and run['text']!=text):
+                _check_input(run, text, identity)
+                if run['request']!=request:
                     raise Conflict('该会话已有未完成的请求。')
                 if run['revision']!=self.revision:raise Conflict('请使用原运行版本恢复任务。')
                 if run['until']>time.time():raise Conflict('其他实例正在执行此请求。')
@@ -210,12 +261,12 @@ class BusinessSessions:
                         raise Conflict('该操作不在等待此次决定。')
                     item.update(actor=actor,decision=kind,decided=time.time())
                     if kind=='reject':
-                        run['status']='rejected'
+                        run.update(status='rejected', stop_reason='rejected')
                         item['state']='rejected'
                         state.pop('active')
                         run.pop('waiting')
                         result=_public(run)
-                        return (None,result),dict(text=run['text'],result=result,audit=run['tools'])
+                        return (None,result), _archive(run, result)
                     if kind=='resolve':item.update(state='done',value=value)
                     else:item['state']='ready'
                     run.pop('waiting')
@@ -229,8 +280,10 @@ class BusinessSessions:
                         note = [*note, dict(role="user", content=context)]
                 else:
                     note = "\n\n".join(filter(None, [note, context]))
-                run: dict = dict(request=request,text=text,revision=self.revision,history=history,
+                run: dict = dict(request=request,text=text,revision=self.revision,history=history,input_digest=identity,
                          note=note,turn_id=uuid4().hex,tools={},models={})
+                if isinstance(note, list):
+                    run["summary_positions"] = summary_positions(note)
                 if (self.segments and self.history_options and self.history_options.layout == "packed" and note
                         and "history" not in d.options.steps):
                     run["packed_history"] = True
@@ -241,7 +294,8 @@ class BusinessSessions:
             state['active']=run
             return (run,None),None
         run,finished=await self._edit(session,request,acquire)
-        if not run:return finished
+        if not run:
+            return self._committed(finished) if decision else finished
 
         def guarded(action):
             def change(state,old):
@@ -271,6 +325,7 @@ class BusinessSessions:
                 state["active"] = run
                 return None, None
             await self._edit(session, request, guarded(interrupted))
+            self._committed(_public(run))
             raise
         finally:
             checkpoints.active.reset(ctx)
@@ -288,7 +343,7 @@ class BusinessSessions:
                 return _public(run),None
             state.pop('active')
             public={k:result[k] for k in ('answer','status','usage','revision')}
-            public.update(request=request)
+            public.update(request=request, actions=_actions(run["tools"]))
             for key in ('reply','projectRevision','runtime','turn_id','stop_reason'):
                 if key in result:public[key]=result[key]
             if result['status']=='allow':
@@ -317,9 +372,9 @@ class BusinessSessions:
                     self._plan_next(state)
             if state.get("job"):
                 state["job"].setdefault("turn_id", run.get("turn_id"))
-            return public,dict(text=run['text'],result=public,messages=result['messages'],audit=run['tools'],
-                               wire=result['wire'],reply=result.get('reply'))
-        return await self._edit(session,request,guarded(complete))
+            return public, _archive(run, public, messages=result["messages"],
+                                    wire=result["wire"], reply=result.get("reply"))
+        return self._committed(await self._edit(session,request,guarded(complete)))
 
     def _plan_next(self, state):
         try:

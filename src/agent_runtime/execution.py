@@ -110,7 +110,7 @@ class Execution:
             else self.options.tools.timeout_s
         )
 
-    async def model(self, call, stage):
+    async def model(self, call, stage, *, prepare=None):
         settings = self.options.model
         if self.journal:
             self.attempts = max(self.attempts, self.journal.run.get("modelAttempts", 0))
@@ -120,6 +120,8 @@ class Execution:
             if time.monotonic() >= self.deadline:
                 self.record("model", error="turn_timeout", stage=stage)
                 raise Deadline("turn")
+            if prepare:
+                prepare(self.attempts + 1)
             self.attempts += 1
             if self.journal:
                 self.journal.run["modelAttempts"] = self.attempts

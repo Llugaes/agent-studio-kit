@@ -16,6 +16,10 @@ class Problem(Exception):pass
 class ContextOverflow(Problem):pass
 class AccessDenied(Problem):pass
 
+
+class MissingEvidence(Problem):
+    """Stop this turn without asking the model to invent a missing observation."""
+
 def check_context_error(data):
     error = data.get('error') if isinstance(data,dict) else None
     if isinstance(error,dict) and (error.get('code') in ('context_length_exceeded','context_window_exceeded') or error.get('type')=='context_length_exceeded'):
@@ -39,7 +43,7 @@ def visible_answer(text):
         raise Problem("模型未返回完整的公开答复，请重试。")
     return tail.strip() if tail!=text else text
 
-async def completion(key,body,calls,stage):
+async def completion(key,body,calls,stage,*,prepare=None):
     from .execution import current
     run = current.get()
 
@@ -56,7 +60,11 @@ async def completion(key,body,calls,stage):
                 trace.meta["ms"] = round(1000 * (monotonic() - start_time), 3)
                 notify("after_model_call", **trace.meta)
 
-    return await run.model(attempt, stage) if run else await attempt()
+    if run:
+        return await run.model(attempt, stage, prepare=prepare)
+    if prepare:
+        prepare(None)
+    return await attempt()
 
 
 async def _completion(key,body,calls,stage,trace):

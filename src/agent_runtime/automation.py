@@ -22,7 +22,8 @@ from jsonschema import Draft202012Validator, ValidationError as SchemaError
 from agent_runtime.providers import ROOT, Problem, models, completion, cache_stats, CUSTOM
 from .registry import CatalogMap, notify, check_access, permitted
 from . import structured, tracing
-from .providers import AccessDenied
+from .providers import AccessDenied, MissingEvidence
+from .history import summary_positions
 from agent_runtime.graph import ID, Strict, Graph, Ask, issues, clean
 from agent_runtime.resources import tools, servers, skills, session, active_data, mcp_result
 from agent_runtime.runtime import execute
@@ -260,6 +261,7 @@ class Meter(httpx2.AsyncBaseTransport):
     def __init__(self,d,calls,wire,step,emit,view,system):
         self.view,self.instructions=view,system
         self.d,self.calls,self.wire,self.step,self.emit=d,calls,wire,step,emit
+        self.tool_rounds = []
         self.finalizing = False
         self.stop_reason = None
 
@@ -306,31 +308,7 @@ class Meter(httpx2.AsyncBaseTransport):
             if n_calls>=self.d.maxCalls:raise Problem("本轮决策次数已用完。")
         if len(self.calls)>=36:raise Problem("达到总调用上限。")
         n=len(self.wire['rounds'])+1
-        closing=bool(getattr(self.view,'progress',None) and self.view.progress.project(obj,n,self.step))
-        choosing = False
-        if self.view.constraint_phase == "final":
-            run = execution.current.get()
-            last = max(n, run.attempts + 1 if run else n) >= self.d.maxCalls
-            if self.finalizing or closing or last or not obj.get("tools"):
-                self.stop_reason = self.stop_reason or ("budget" if last else "tools_exhausted")
-                closing = self.finalizing = True
-                for key in ("tools", "tool_choice", "parallel_tool_calls"):
-                    obj.pop(key, None)
-            else:
-                choosing = True
-                obj.pop("response_format", None)
-                obj.pop("ebnf", None)
-        if closing:
-            schema=obj.get('tools',[])
-            names=[t['function']['name'] for t in schema]
-        entry: dict = dict(systemHash=fingerprint(system),toolHash=fingerprint(schema),requestHash=fingerprint([msgs,schema]),roles=[m['role'] for m in msgs])
-        entry.update(parallelToolCalls=obj.get('parallel_tool_calls',False),announcements=systems[1:],visibleTools=names,mcp=sorted(self.view.loaded),working=self.view.snapshot() if self.view.managed else None)
-        # Per-message structure only. Never persist a second copy of user/tool content.
-        entry['messageKeys']=[fingerprint(m) for m in msgs]
-        self.wire["rounds"].append(entry)
-        if n==1:self.wire.update(system=system,toolNames=names,**entry)
-        self.emit({"pending":"等候第 "+str(n)+" 次模型选择"})
-        journal=checkpoints.active.get()
+        journal = checkpoints.active.get()
         run = execution.current.get()
         limit = journal.limit if journal else run.options.context.input_limit if run else None
         if run and "fit" in run.options.steps:
@@ -340,21 +318,62 @@ class Meter(httpx2.AsyncBaseTransport):
             limit = min(requested, limit) if limit else requested
         if n == 1:
             self.window = transport_policy.Window.from_history(msgs, self.view)
-        entry["output_mode"] = "choose" if choosing else self.view.output_mode
-        if journal and str(n) in journal.run["models"]:
-            entry["replayed"] = True
         window = self.window.copy()
+        if self.view.progress and self.view.progress.reused:
+            transport_policy.reuse_results(msgs, window, self.tool_rounds, self.view.progress.reused)
+        entry: dict = dict(systemHash=fingerprint(system), announcements=systems[1:],
+                     mcp=sorted(self.view.loaded), working=self.view.snapshot() if self.view.managed else None)
+        self.wire["rounds"].append(entry)
+        self.emit({"pending":"等候第 "+str(n)+" 次模型选择"})
+        original = obj.copy()
+
+        def prepare(attempt, retry):
+            # The previous attempt may have removed a native constraint or pruned history.
+            attempt = attempt or n
+            obj.clear()
+            obj.update(original, messages=msgs.copy())
+            closing = self.view.progress and self.view.progress.project(obj, attempt, self.step)
+            choosing = False
+            if self.view.constraint_phase == "final":
+                last = attempt >= self.d.maxCalls
+                if self.finalizing or closing or last or not obj.get("tools"):
+                    self.stop_reason = self.stop_reason or ("budget" if last else "tools_exhausted")
+                    self.finalizing = True
+                    for key in ("tools", "tool_choice", "parallel_tool_calls"):
+                        obj.pop(key, None)
+                else:
+                    choosing = True
+                    obj.pop("response_format", None)
+                    obj.pop("ebnf", None)
+            signature = checkpoints.digest(obj) if journal else None
+            previous_size = entry.get("inputBudget", {}).get("after")
+            budget = transport_policy.fit_attempt(obj, limit, self.view.projections, window.copy(), retry,
+                                                  previous_size=previous_size)
+            schema = obj.get("tools", [])
+            visible = [tool["function"]["name"] for tool in schema]
+            messages = obj["messages"]
+            entry.update(toolHash=fingerprint(schema), requestHash=fingerprint([messages, schema]),
+                         roles=[m["role"] for m in messages], messageKeys=[fingerprint(m) for m in messages],
+                         parallelToolCalls=obj.get("parallel_tool_calls", False), visibleTools=visible,
+                         output_mode="choose" if choosing else self.view.output_mode, inputBudget=budget)
+            if n == 1:
+                self.wire.update(system=system, toolNames=visible, **entry)
+            return signature, budget
+
         def send():
-            return transport_policy.model_step(obj,lambda:completion(self.d.model,obj,self.calls,"模型 "+str(n)),
-                                               limit, self.view.projections, window)
-        resp,budget=await journal.decision(n,obj,self.calls,send,self.view.projections,limit,window) if journal else await send()
-        entry['inputBudget']=budget
+            def request(before_send):
+                return completion(self.d.model, obj, self.calls, "模型 "+str(n), prepare=before_send)
+            return transport_policy.prepared_step(request, prepare)
+
+        if journal:
+            if str(n) in journal.run["models"]:
+                entry["replayed"] = True
+            resp, budget = await journal.decision(n, obj, self.calls, send, prepare)
+        else:
+            resp, budget, _ = await send()
         if run:
             run.record('input', number=n, limit=limit, **budget)
-        if budget['pruned']:
-            entry.update(requestHash=fingerprint([msgs,schema]),messageKeys=[fingerprint(m) for m in msgs],
-                         roles=[m["role"] for m in msgs])
-            if n==1:self.wire.update(entry)
+        names = entry["visibleTools"]
         batch=resp["choices"][0]["message"].get('tool_calls') or []
         chosen=[t["function"]["name"] for t in batch]
         if set(chosen) - set(names):
@@ -365,7 +384,9 @@ class Meter(httpx2.AsyncBaseTransport):
             raise Problem("同一轮的工具请求缺少唯一调用 ID。")
         if self.stop_reason:
             self.view.stop_reason = self.stop_reason
-        if choosing and not batch:
+        if batch:
+            self.tool_rounds.append(n)
+        if entry["output_mode"] == "choose" and not batch:
             return None
         return resp
 
@@ -432,6 +453,7 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
     run = execution.current.get()
     seen={}
     history_views={}
+    read_previews = {}
     journal = checkpoints.active.get()
     skill_ops = {a.op for a in d.abilities if a.kind == "skill"}
     def can_read_skill(name):
@@ -465,7 +487,6 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
     step(kind="input",name="用户",text=turn.text)
     view=RuntimeView(d,history,step,before)
     view.exhausted = {name for name in skill_ops & view.direct if not can_read_skill(name)}
-    view.projections={}
     options=d.policies.get('tools')
     view.progress=read_progress.Progress(d,seen,policy.resolve(d.policies,'tools')[1]) if options and options.id=='progress' else None
     if run and (run.options.tools.rules or "stop" in d.options.steps):
@@ -497,6 +518,8 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
         prior=ModelMessagesTypeAdapter.validate_python([msg for batch in view.initial_history for msg in batch])
     prefix = []
     if isinstance(context_note, list):
+        view.summary_positions = set(journal.run.get("summary_positions", []) if journal
+                                     else summary_positions(context_note))
         if history:
             raise Problem("分段消息和原始历史只能提供一份。")
         for entry in context_note:
@@ -626,6 +649,13 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                 if a.kind == "skill":
                     step(**event)
                     return out
+                if "reusedFrom" in span:
+                    # Reuse the original projection, including its optional compact fallback.
+                    preview = read_previews.get((span["reusedFrom"], span["reusedCallId"]))
+                    if preview:
+                        view.projections[ctx.tool_call_id] = preview
+                    step(**event)
+                    return out
                 visible=index.attach(event) if index else out
                 remembered=out
                 if visible is not out and 'receipt' in visible:
@@ -666,6 +696,8 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                     view.projections[ctx.tool_call_id] = fallback
                     if run:
                         run.record("receipt", op=a.op, reason="no_read_budget")
+                if view.progress and view.progress.settings.reuse and ctx.tool_call_id in view.projections:
+                    read_previews[decision, ctx.tool_call_id] = view.projections[ctx.tool_call_id]
                 if visible is not out:
                     history_views[(a.op,ctx.tool_call_id)]=(visible,remembered)
                 step(**event)
@@ -873,10 +905,15 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
             root=exc
             while not isinstance(root,Problem) and root.__cause__ and root.__cause__ is not root:
                 root=root.__cause__
-            if isinstance(root, AccessDenied):
+            if isinstance(root, MissingEvidence):
+                status = "hold"
+                answer = ""
+                step(kind="policy", name="缺少答复依据", status=status, text=str(root))
+            elif isinstance(root, AccessDenied):
                 extra["error_category"] = "access_denied"
-            error=str(root) if isinstance(root,Problem) else ("达到调用上限" if 'Limit' in type(exc).__name__ else '执行失败 · '+type(root).__name__)
-            step(kind="error",text=error,name="运行结束")
+            if not isinstance(root, MissingEvidence):
+                error=str(root) if isinstance(root,Problem) else ("达到调用上限" if 'Limit' in type(exc).__name__ else '执行失败 · '+type(root).__name__)
+                step(kind="error",text=error,name="运行结束")
     if error and events[-2]["kind"] == "tool_error":
         extra["error_category"] = events[-2]["category"]
     if run:
@@ -884,6 +921,8 @@ async def _act(turn, emit, *, context_note='',context_applied=False):
                                     getattr(view, "stop_reason", None))
     elif getattr(view, "stop_reason", None):
         extra["stop_reason"] = view.stop_reason
+    if status == "hold" and not error:
+        extra["stop_reason"] = "missing_evidence"
     if error:
         extra["stop_reason"] = extra.get("error_category", "error")
     return dict(**extra,status='error' if error else status,attempts=attempts,id=uuid.uuid4().hex[:12],revision=fingerprint(d.model_dump()),definition=d.model_dump(),text=turn.text,case=turn.case,answer=answer,events=events,wire=wire,usage=cache_stats(calls),history=len(history),messages=messages,at=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-start,2),error=error)
